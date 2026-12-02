@@ -91,9 +91,7 @@ export interface PortalUserRecord {
   pendingEmail?: string;
   pendingEmailTokenHash?: string;
   pendingEmailTokenExpiresAt?: string;
-  accountStatus: 'active' | 'suspended' | 'pending_closure' | 'closed';
-  suspendedAt?: string;
-  suspensionReason?: string;
+  accountStatus: 'active' | 'pending_closure' | 'closed';
   closureRequestedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -284,7 +282,6 @@ export interface OrderRecord {
   };
   cancellationRequested?: boolean;
   cancellationReason?: string;
-  expiresAt?: string;
   idempotencyKey?: string;
   items: OrderItemRecord[];
   timeline: OrderTimelineEntry[];
@@ -307,6 +304,24 @@ export interface PaymentRecord {
   failureReason?: string;
   refundedMinor: number;
   idempotencyKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentRefundRecord {
+  id: string;
+  paymentId: string;
+  orderId: string;
+  provider: PaymentProviderId;
+  providerTransactionId?: string;
+  providerRefundId?: string;
+  amountMinor: number;
+  currency: PortalCurrency;
+  reason: string;
+  status: 'pending' | 'succeeded' | 'failed';
+  idempotencyKey: string;
+  requestedBy: string;
+  approvedBy?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -388,9 +403,6 @@ export interface SubscriptionRecord {
   inclusions: string[];
   currentPeriodStart?: string;
   currentPeriodEnd?: string;
-  gracePeriodEndsAt?: string;
-  failedRenewalCount?: number;
-  lastRenewalAt?: string;
   cancelRequestedAt?: string;
   provider?: PaymentProviderId;
   createdAt: string;
@@ -407,6 +419,8 @@ export interface ProjectMilestoneRecord {
   sortOrder: number;
 }
 
+export type FileScanStatus = 'quarantined_unscanned' | 'clean' | 'flagged';
+
 export interface ProjectAttachmentRecord {
   id: string;
   userId: string;
@@ -421,6 +435,9 @@ export interface ProjectAttachmentRecord {
   category: 'brief' | 'reference' | 'message_attachment' | 'deliverable' | 'support_attachment';
   version: number;
   uploadedByRole: 'client' | 'team';
+  scanStatus?: FileScanStatus;
+  quarantineReason?: string;
+  contentSha256?: string;
   uploadedAt: string;
 }
 
@@ -564,96 +581,43 @@ export interface CustomPackageInquiryRecord {
   createdAt: string;
 }
 
-export interface CustomerOrganizationRecord {
+export interface ApprovedProposalItemRecord {
   id: string;
-  ownerUserId: string;
-  legalName: string;
-  tradeName: string;
-  taxId: string;
-  industry: string;
-  billingEmail: string;
-  billingAddress: string;
-  country: string;
-  members: Array<{
-    id: string;
-    email: string;
-    role: 'owner' | 'billing_admin' | 'project_manager' | 'member';
-    status: 'invited' | 'active' | 'revoked';
-    addedAt: string;
-  }>;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DigitalEntitlementRecord {
-  id: string;
-  userId: string;
-  orderId: string;
-  orderNumber: string;
   productId: string;
+  packageId: string;
+  productSlug: string;
   productName: string;
   packageName: string;
-  licenseKey: string;
-  versionLabel: string;
-  maxDownloads: number;
-  downloadCount: number;
-  status: 'active' | 'revoked' | 'expired';
-  expiresAt?: string;
-  createdAt: string;
+  billingType: 'one_time' | 'subscription_monthly' | 'credit_pack';
+  quantity: number;
+  unitPriceMinor: number;
+  lineTotalMinor: number;
+  creditsAllocated: number;
+  revisionLimit: number;
 }
 
-export interface DigitalDownloadLogRecord {
+export interface ApprovedProposalRecord {
   id: string;
-  entitlementId: string;
+  proposalNumber: string;
   userId: string;
-  ipAddress: string;
-  userAgent: string;
-  downloadedAt: string;
-}
-
-export interface PaymentRefundRecord {
-  id: string;
-  paymentId: string;
-  orderId: string;
-  orderNumber: string;
-  amountMinor: number;
+  inquiryId?: string;
+  title: string;
+  scopeSummary: string;
   currency: PortalCurrency;
-  reason: string;
-  status: 'pending_approval' | 'approved' | 'processed' | 'rejected' | 'failed';
-  requestedBy: string;
-  approvedBy?: string;
-  providerRefundId?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface PortalConsentRecord {
-  id: string;
-  userId?: string;
-  email: string;
-  policySlug: string;
-  policyVersion: string;
-  accepted: boolean;
-  ipAddress: string;
-  userAgent: string;
-  recordedAt: string;
-}
-
-export interface UserMfaState {
-  enabled: boolean;
-  secret?: string;
-  encryptedSecret?: string;
-  enrolledAt?: string;
-  lastUsedStep?: number;
-  recoveryCodeHashes?: string[];
-  failedAttempts?: number;
-  lockedUntil?: string;
+  fxRateSnapshot: number;
+  subtotalMinor: number;
+  taxMinor: number;
+  totalMinor: number;
+  status: 'approved' | 'accepted' | 'expired' | 'revoked';
+  items: ApprovedProposalItemRecord[];
+  issuedBy: string;
+  issuedAt: string;
+  expiresAt: string;
+  acceptedOrderId?: string;
 }
 
 export interface PortalRepository {
-  readonly mode: 'postgres' | 'supabase' | 'local_dev';
-  readonly supabaseWritePersistenceImplemented?: boolean;
-  close?(): Promise<void>;
+  readonly mode: 'supabase' | 'local_dev' | 'unconfigured';
   // Auth & Users
   findUserByEmail(email: string): Promise<PortalUserRecord | null>;
   findUserById(userId: string): Promise<PortalUserRecord | null>;
@@ -675,10 +639,6 @@ export interface PortalRepository {
   requestEmailChange(userId: string, newEmail: string, tokenHash: string, expiresAt?: string): Promise<void>;
   confirmEmailChange(userId: string, tokenHash: string): Promise<PortalUserRecord | null>;
   requestAccountClosure(userId: string, reason: string): Promise<PortalUserRecord>;
-  suspendUser?(userId: string, reason: string, actor: string): Promise<PortalUserRecord | null>;
-  reactivateUser?(userId: string, actor: string): Promise<PortalUserRecord | null>;
-  getUserMfaState?(userId: string): Promise<UserMfaState>;
-  setUserMfaState?(userId: string, state: UserMfaState): Promise<void>;
 
   // Sessions
   createSession(input: Omit<PortalSessionRecord, 'id' | 'createdAt' | 'lastSeenAt'>): Promise<PortalSessionRecord>;
@@ -689,37 +649,53 @@ export interface PortalRepository {
   revokeOtherUserSessions(userId: string, keepTokenHash: string): Promise<void>;
   revokeAllUserSessions(userId: string): Promise<void>;
 
-  // Profile, Organization & Addresses
+  // Profile & Addresses
   getProfile(userId: string): Promise<PortalProfileRecord | null>;
   updateProfile(userId: string, patch: Partial<PortalProfileRecord>): Promise<PortalProfileRecord>;
-  getOrganization?(userId: string): Promise<CustomerOrganizationRecord | null>;
-  upsertOrganization?(
-    userId: string,
-    input: Partial<Omit<CustomerOrganizationRecord, 'id' | 'ownerUserId' | 'createdAt' | 'updatedAt'>>
-  ): Promise<CustomerOrganizationRecord>;
   listAddresses(userId: string): Promise<ClientAddressRecord[]>;
   upsertAddress(userId: string, address: Omit<ClientAddressRecord, 'id' | 'userId' | 'createdAt' | 'updatedAt'> & { id?: string }): Promise<ClientAddressRecord>;
   deleteAddress(userId: string, addressId: string): Promise<boolean>;
 
-  // Catalog & Promotions
+  // Catalog
   listCategories(): Promise<ProductCategoryRecord[]>;
   listProducts(filters?: { categorySlug?: string; search?: string }): Promise<ProductRecord[]>;
   getProductBySlug(slug: string): Promise<ProductRecord | null>;
   getPackageById(packageId: string): Promise<{ product: ProductRecord; pkg: ProductPackageRecord } | null>;
   getDiscountCode(code: string): Promise<DiscountCodeRecord | null>;
-  listDiscountCodes?(includeInactive?: boolean): Promise<DiscountCodeRecord[]>;
-  upsertDiscountCode?(record: DiscountCodeRecord): Promise<DiscountCodeRecord>;
 
-  // Custom Enterprise Inquiry
+  // Custom Enterprise Inquiry & Authorized Commercial Proposals
   createCustomInquiry(input: Omit<CustomPackageInquiryRecord, 'id' | 'referenceNumber' | 'status' | 'createdAt'>): Promise<CustomPackageInquiryRecord>;
   listCustomInquiries(userId: string): Promise<CustomPackageInquiryRecord[]>;
+  createApprovedProposal(input: {
+    userId: string;
+    inquiryId?: string;
+    title: string;
+    scopeSummary: string;
+    currency: PortalCurrency;
+    items: Array<{
+      productId: string;
+      packageId: string;
+      productSlug: string;
+      productName: string;
+      packageName: string;
+      billingType: 'one_time' | 'subscription_monthly' | 'credit_pack';
+      quantity: number;
+      unitPriceMinor: number;
+      creditsAllocated: number;
+      revisionLimit: number;
+    }>;
+    issuedBy?: string;
+    expiresInDays?: number;
+  }): Promise<ApprovedProposalRecord>;
+  listApprovedProposals(userId: string): Promise<ApprovedProposalRecord[]>;
+  getApprovedProposalById(userId: string, proposalId: string): Promise<ApprovedProposalRecord | null>;
+  markProposalAccepted(userId: string, proposalId: string, orderId: string): Promise<ApprovedProposalRecord | null>;
 
   // Cart
   getCart(userId: string): Promise<ShoppingCartRecord>;
   saveCart(cart: ShoppingCartRecord): Promise<ShoppingCartRecord>;
 
-  // Orders, Payments, Invoices, Refunds & Digital Entitlements
-  allocatePaymentReference?(date?: Date): Promise<string>;
+  // Orders, Payments, Invoices
   findOrderByIdempotencyKey(userId: string, key: string): Promise<OrderRecord | null>;
   createOrder(input: Omit<OrderRecord, 'id' | 'orderNumber' | 'createdAt' | 'updatedAt'>): Promise<{ order: OrderRecord; invoice: InvoiceRecord; payment: PaymentRecord }>;
   listOrders(userId: string): Promise<OrderRecord[]>;
@@ -727,6 +703,37 @@ export interface PortalRepository {
   getOrderByIdInternal(orderId: string): Promise<OrderRecord | null>;
   requestOrderCancellation(userId: string, orderId: string, reason: string): Promise<OrderRecord | null>;
   listPayments(userId: string): Promise<PaymentRecord[]>;
+  getPaymentByIdInternal?(paymentId: string): Promise<PaymentRecord | null>;
+  updatePaymentInitiation?(
+    paymentId: string,
+    patch: {
+      providerTransactionId?: string;
+      checkoutUrl?: string;
+      environment: 'disabled' | 'sandbox' | 'live';
+      status?: PaymentStatus;
+      failureReason?: string;
+    }
+  ): Promise<PaymentRecord | null>;
+  recordAuthorizedRefund?(input: {
+    paymentId: string;
+    orderId: string;
+    provider: PaymentProviderId;
+    providerTransactionId?: string;
+    providerRefundId?: string;
+    amountMinor: number;
+    currency: PortalCurrency;
+    reason: string;
+    status: 'pending' | 'succeeded' | 'failed';
+    idempotencyKey: string;
+    requestedBy: string;
+    approvedBy?: string;
+  }): Promise<{
+    refund: PaymentRefundRecord;
+    payment?: PaymentRecord;
+    order?: OrderRecord;
+    deduplicated: boolean;
+  }>;
+  listRefundsByPaymentId?(paymentId: string): Promise<PaymentRefundRecord[]>;
   listInvoices(userId: string): Promise<InvoiceRecord[]>;
   getInvoiceById(userId: string, invoiceId: string): Promise<InvoiceRecord | null>;
   recordWebhookAndConfirmPayment(input: {
@@ -738,25 +745,7 @@ export interface PortalRepository {
     currency: PortalCurrency;
     eventStatus: 'paid' | 'failed' | 'refunded';
     payloadSummary: Record<string, unknown>;
-  }): Promise<{
-    deduplicated: boolean;
-    order?: OrderRecord;
-    creditsAllocated: number;
-    projectCreated?: ProjectRecord;
-    ophireumPaymentReference?: string;
-    entitlementsCreated?: DigitalEntitlementRecord[];
-  }>;
-  listDigitalEntitlements?(userId: string): Promise<DigitalEntitlementRecord[]>;
-  getDigitalEntitlementById?(userId: string, entitlementId: string): Promise<DigitalEntitlementRecord | null>;
-  revokeDigitalEntitlement?(entitlementId: string, reason: string, actor: string): Promise<DigitalEntitlementRecord | null>;
-  recordDigitalDownload?(input: {
-    userId: string;
-    entitlementId: string;
-    ipAddress: string;
-    userAgent: string;
-  }): Promise<{ entitlement?: DigitalEntitlementRecord; log?: DigitalDownloadLogRecord; error?: string }>;
-  listDigitalDownloadLogs?(userId: string): Promise<DigitalDownloadLogRecord[]>;
-  expireStaleOrders?(now?: Date): Promise<OrderRecord[]>;
+  }): Promise<{ deduplicated: boolean; order?: OrderRecord; creditsAllocated: number; projectCreated?: ProjectRecord }>;
 
   // Credits
   getWallet(userId: string): Promise<CreditWalletRecord>;
@@ -774,9 +763,6 @@ export interface PortalRepository {
   // Subscriptions
   listSubscriptions(userId: string): Promise<SubscriptionRecord[]>;
   requestSubscriptionCancel(userId: string, subscriptionId: string): Promise<SubscriptionRecord | null>;
-  renewSubscription?(subscriptionId: string, providerTransactionId?: string): Promise<{ subscription: SubscriptionRecord; creditsAllocated: number } | null>;
-  recordSubscriptionRenewalFailure?(subscriptionId: string, reason: string, graceDays?: number): Promise<SubscriptionRecord | null>;
-  changeSubscriptionPlan?(userId: string, subscriptionId: string, newPackageId: string): Promise<{ subscription?: SubscriptionRecord; error?: string }>;
 
   // Projects, Milestones, Messages, Deliverables, Revisions
   createProject(input: Omit<ProjectRecord, 'id' | 'referenceNumber' | 'assignedCoordinator' | 'assignedTeam' | 'currentStage' | 'progressPercent' | 'revisionsUsed' | 'approvalHistory' | 'createdAt' | 'updatedAt'>): Promise<{ project: ProjectRecord; milestones: ProjectMilestoneRecord[] }>;
@@ -799,6 +785,11 @@ export interface PortalRepository {
   saveAttachment(record: Omit<ProjectAttachmentRecord, 'id' | 'uploadedAt'>, buffer: Buffer): Promise<ProjectAttachmentRecord>;
   listAttachments(userId: string, projectId?: string): Promise<ProjectAttachmentRecord[]>;
   getAttachmentById(userId: string, fileId: string): Promise<{ record: ProjectAttachmentRecord; buffer: Buffer } | null>;
+  updateAttachmentScanStatus?(
+    fileId: string,
+    scanStatus: FileScanStatus,
+    quarantineReason?: string
+  ): Promise<ProjectAttachmentRecord | null>;
 
   // Support
   createSupportTicket(input: {
@@ -814,60 +805,13 @@ export interface PortalRepository {
   listSupportTickets(userId: string): Promise<SupportTicketRecord[]>;
   replySupportTicket(userId: string, ticketId: string, senderName: string, body: string, attachmentIds: string[]): Promise<SupportTicketRecord | null>;
 
-  // Notifications, Activities, Consents & Privacy
+  // Notifications & Activities
   listNotifications(userId: string): Promise<NotificationRecord[]>;
   markNotificationRead(userId: string, notificationId: string): Promise<boolean>;
   markAllNotificationsRead(userId: string): Promise<void>;
   addNotification(input: Omit<NotificationRecord, 'id' | 'isRead' | 'createdAt'>): Promise<NotificationRecord>;
   listActivities(userId: string, limit?: number): Promise<ClientActivityLogRecord[]>;
   addActivity(input: Omit<ClientActivityLogRecord, 'id' | 'createdAt'>): Promise<ClientActivityLogRecord>;
-  recordConsent?(input: Omit<PortalConsentRecord, 'id' | 'recordedAt'>): Promise<PortalConsentRecord>;
-  listConsents?(userId: string): Promise<PortalConsentRecord[]>;
-  exportUserPersonalData?(userId: string): Promise<Record<string, unknown>>;
-
-  // Admin Command Center & BI Operations
-  adminListUsers?(): Promise<Array<{ user: Omit<PortalUserRecord, 'passwordHash'>; profile: PortalProfileRecord | null }>>;
-  adminListOrders?(): Promise<OrderRecord[]>;
-  adminListPayments?(): Promise<PaymentRecord[]>;
-  adminListInvoices?(): Promise<InvoiceRecord[]>;
-  adminListSubscriptions?(): Promise<SubscriptionRecord[]>;
-  adminListProjects?(): Promise<ProjectRecord[]>;
-  adminListSupportTickets?(): Promise<SupportTicketRecord[]>;
-  adminListRefunds?(): Promise<PaymentRefundRecord[]>;
-  adminUpdateOrderStatus?(orderId: string, status: OrderStatus, actor: string, note: string): Promise<OrderRecord | null>;
-  adminUpdateProjectStage?(projectId: string, stage: ProjectStage, actor: string, note: string): Promise<ProjectRecord | null>;
-  adminReplySupportTicket?(ticketId: string, senderName: string, body: string, nextStatus?: SupportTicketStatus): Promise<SupportTicketRecord | null>;
-  adminRequestRefund?(input: { paymentId: string; amountMinor: number; reason: string; requestedBy: string }): Promise<PaymentRefundRecord | null>;
-  adminDecideRefund?(refundId: string, decision: 'approved' | 'rejected' | 'processed', actor: string): Promise<PaymentRefundRecord | null>;
-  adminCreateDeliverable?(input: {
-    projectId: string;
-    title: string;
-    description: string;
-    fileId: string;
-    actor: string;
-  }): Promise<ProjectDeliverableRecord | null>;
-  adminGetProjectDetail?(projectId: string): Promise<{
-    project: ProjectRecord;
-    milestones: ProjectMilestoneRecord[];
-    messages: ProjectMessageRecord[];
-    attachments: ProjectAttachmentRecord[];
-    deliverables: ProjectDeliverableRecord[];
-    revisions: RevisionRequestRecord[];
-  } | null>;
-  adminAssignProject?(input: {
-    projectId: string;
-    assignedCoordinator: string;
-    assignedTeam: string;
-    actor: string;
-    note?: string;
-  }): Promise<ProjectRecord | null>;
-  adminUpdateRevisionStatus?(input: {
-    projectId: string;
-    revisionId: string;
-    status: RevisionRequestRecord['status'];
-    teamResponse?: string;
-    actor: string;
-  }): Promise<RevisionRequestRecord | null>;
 }
 
 export const USD_TO_PHP_REFERENCE_RATE = 58;

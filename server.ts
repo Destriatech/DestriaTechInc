@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -5,6 +6,8 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { createApp } from './src/server/app';
 import { logStructured } from './src/server/logger';
+import { attachVoiceLiveBridge } from './src/server/voiceLiveBridge';
+import { attachFrontDeskVoiceStreamBridge } from './src/server/frontDeskVoiceStreamBridge';
 
 dotenv.config();
 
@@ -26,7 +29,6 @@ const PORT = resolveListenPort(process.env.PORT);
 
 function resolveDistDirectory(): string | null {
   const candidates = [
-    path.resolve(__dirname, '..'),
     path.resolve(__dirname, 'dist'),
     path.resolve(process.cwd(), 'dist'),
   ];
@@ -39,19 +41,31 @@ function resolveDistDirectory(): string | null {
 }
 
 async function startServer() {
-  const { app, db, emailService, attachLiveVoice, runtimeLifecycle, close } = createApp();
+  const {
+    app,
+    db,
+    emailService,
+    authService,
+    ai,
+    aiRuntimeConfig,
+    aiToolsExecutor,
+    frontDeskStore,
+    frontDeskOperationsStore,
+    localInferenceClient,
+    frontDeskTokenSigner,
+    frontDeskUnifiedGateway,
+    allowedOrigins,
+  } = createApp();
+  const workerId = `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 
-  // Always fail closed with 404 JSON for unmatched /api/* routes before SPA/Vite fallback
-  app.all('/api/*', (_req: Request, res: Response) => {
-    res.status(404).json({
-      success: false,
-      code: 'NOT_FOUND',
-      error: 'API endpoint not found.',
-    });
-  });
+  if (process.env.NODE_ENV !== 'production') {
+    const publicDir = path.resolve(__dirname, 'public');
+    const staticAssetOpts = { redirect: false, index: false };
+    app.use('/resources', express.static(path.join(publicDir, 'resources'), staticAssetOpts));
+    app.use('/documents', express.static(path.join(publicDir, 'documents'), staticAssetOpts));
+    app.use('/branding', express.static(path.join(publicDir, 'branding'), staticAssetOpts));
+    app.use('/worklets', express.static(path.join(publicDir, 'worklets'), staticAssetOpts));
 
-  const isCompiledBundle = __filename.endsWith('.mjs');
-  if (process.env.NODE_ENV !== 'production' && !isCompiledBundle) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, port: PORT },
@@ -64,7 +78,7 @@ async function startServer() {
       app.use(express.static(distDir));
       app.get('*', (req: Request, res: Response) => {
         if (req.path.startsWith('/api')) {
-          res.status(404).json({ success: false, code: 'NOT_FOUND', error: 'API endpoint not found.' });
+          res.status(404).json({ success: false, error: 'API endpoint not found' });
           return;
         }
         res.sendFile(path.join(distDir, 'index.html'));
@@ -74,72 +88,107 @@ async function startServer() {
       app.get('/', (_req: Request, res: Response) => {
         res.status(200).json({
           success: true,
-          service: 'OPHIREUM NETWORK API Gateway',
+          service: 'DESTRIA NETWORK API Gateway',
           healthEndpoint: '/api/health',
-          readyEndpoint: '/api/ready',
-          versionEndpoint: '/api/version',
         });
       });
       app.use((req: Request, res: Response) => {
         res.status(404).json({
           success: false,
-          code: 'NOT_FOUND',
-          error: req.path.startsWith('/api') ? 'API endpoint not found.' : 'Not found on API host.',
+          error: req.path.startsWith('/api') ? 'API endpoint not found' : 'Not found on API host',
         });
       });
     }
   }
 
-  // Periodic background email outbox retry worker (only when both DB & email provider are configured)
+  // Periodic background email outbox retry worker with atomic lease claiming
   let retryTimer: ReturnType<typeof setInterval> | null = null;
   if (db.isConfigured && emailService.isConfigured()) {
     retryTimer = setInterval(() => {
-      void emailService.processRetryQueue(15).catch((err) => {
-        logStructured('warn', 'outbox_retry_worker_error', { error: err?.message });
+      void emailService.processRetryQueue(15, undefined, workerId, 120).catch((err) => {
+        logStructured('warn', 'outbox_retry_worker_error', {
+          workerId,
+          error: err?.message,
+        });
       });
     }, 60_000);
     retryTimer.unref();
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    const frontDeskPersistence = frontDeskStore.getPersistenceStatus();
     logStructured('info', 'server_started', {
       port: PORT,
+      workerId,
       environment: process.env.NODE_ENV || 'development',
-      runtimeMode: __filename.endsWith('.mjs') ? 'compiled_production_artifact' : 'tsx_source',
       databaseConfigured: db.isConfigured,
+      frontDeskDurable: frontDeskPersistence.durable,
+      frontDeskMode: frontDeskPersistence.mode,
+      databaseMigrationVersion: '010',
+      aiProviderMode: localInferenceClient.providerMode,
+      localInferenceConfigured: localInferenceClient.isConfigured,
+      geminiConfigured: Boolean(ai),
+      geminiProviderStatus: aiRuntimeConfig.getCanonicalProviderStatus(),
       emailConfigured: emailService.isConfigured(),
-      liveVoiceWebSocketPath: '/api/voice/live',
+      adminBootstrapConfigured: authService.isBootstrapLoginConfigured(),
+      allowedOriginsCount: allowedOrigins.length,
     });
   });
 
-  const liveVoice = attachLiveVoice(httpServer);
+  const voiceLiveBridge = attachVoiceLiveBridge(server, {
+    ai,
+    runtimeConfig: aiRuntimeConfig,
+    toolsExecutor: aiToolsExecutor,
+    allowedOrigins,
+  });
 
-  const shutdown = (signal: string) => {
-    runtimeLifecycle.markDraining();
-    logStructured('info', 'server_shutdown_initiated', {
-      signal,
-      inFlightRequests: runtimeLifecycle.inFlightRequests,
-    });
+  const frontDeskVoiceStreamBridge = attachFrontDeskVoiceStreamBridge(server, {
+    gateway: frontDeskUnifiedGateway,
+    operationsStore: frontDeskOperationsStore,
+    localInferenceClient,
+    tokenSigner: frontDeskTokenSigner,
+    allowedOrigins,
+  });
+
+  // Harden HTTP server socket & header timeouts against slowloris / hung upstream connections
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 65_000;
+
+  let isShuttingDown = false;
+  const gracefulShutdown = (signal: NodeJS.Signals) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    logStructured('info', 'server_shutdown_initiated', { signal, workerId });
+    voiceLiveBridge.close();
+    frontDeskVoiceStreamBridge.close();
     if (retryTimer) {
       clearInterval(retryTimer);
       retryTimer = null;
     }
-    void liveVoice.close().finally(() => {
-      httpServer.close(() => {
-        void close().finally(() => {
-          logStructured('info', 'server_shutdown_complete', { signal });
-          process.exit(0);
-        });
-      });
-    });
-    setTimeout(() => {
-      logStructured('warn', 'server_shutdown_forced_timeout', { signal });
+    const forceExitTimer = setTimeout(() => {
+      logStructured('warn', 'server_shutdown_forced_exit', { signal, workerId });
       process.exit(1);
-    }, 10_000).unref();
+    }, 10_000);
+    forceExitTimer.unref();
+
+    server.close((closeErr) => {
+      clearTimeout(forceExitTimer);
+      if (closeErr) {
+        logStructured('error', 'server_shutdown_error', {
+          signal,
+          workerId,
+          error: closeErr.message,
+        });
+        process.exit(1);
+      }
+      logStructured('info', 'server_shutdown_completed', { signal, workerId });
+      process.exit(0);
+    });
   };
 
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
-  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 // Guard auto-start when imported by unit tests

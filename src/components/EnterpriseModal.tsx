@@ -21,9 +21,10 @@ import {
   FileCheck,
 } from 'lucide-react';
 import { AIProcessingVisualizer } from './animations/AIProcessingVisualizer';
-import { COMPANY_CONFIG } from '../data/companyConfig';
+import { Link } from 'react-router-dom';
+import { COMPANY_CONFIG, corporateIdentity } from '../data/companyConfig';
 import { apiUrl } from '../lib/apiClient';
-import { navigateToAppPath, navigateToPortalPath } from '../portal/PortalRouter';
+import { ROUTES } from '../config/routes';
 
 interface EnterpriseModalProps {
   isOpen: boolean;
@@ -39,7 +40,7 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
   const [activeTab, setActiveTab] = useState<'portal' | 'studio' | 'agents' | 'admin'>(defaultTab);
   const [adminSubTab, setAdminSubTab] = useState<'appointments' | 'inquiries' | 'audit'>('inquiries');
 
-  // Admin auth session state (strictly in-memory + HttpOnly cookie, zero browser web storage)
+  // Admin auth session state (memory-only token + HttpOnly cookie continuity; zero Web Storage)
   const [adminToken, setAdminToken] = useState<string>('');
   const [adminProfile, setAdminProfile] = useState<{ email: string; role: string } | null>(null);
   const [loginEmail, setLoginEmail] = useState('');
@@ -56,23 +57,29 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
   const [promptInput, setPromptInput] = useState('');
   const [studioGenerating, setStudioGenerating] = useState(false);
   const [studioOutput, setStudioOutput] = useState<string | null>(null);
-  const [studioProvider, setStudioProvider] = useState<string | null>(null);
-  const [publicAgents, setPublicAgents] = useState<any[]>([]);
 
-  const loadAuthorizedAdminData = useCallback(async (tokenToUse: string) => {
+  const loadAuthorizedAdminData = useCallback(async (tokenToUse?: string, silentOnUnauthenticated = false) => {
     setIsLoadingAdminData(true);
     setAdminDataError(null);
 
     try {
-      const headers: Record<string, string> = {};
-      if (tokenToUse) headers['Authorization'] = `Bearer ${tokenToUse}`;
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (tokenToUse) {
+        headers.Authorization = `Bearer ${tokenToUse}`;
+      }
       const sessionRes = await fetch(apiUrl('/api/admin/auth/session'), {
         headers,
         credentials: 'include',
       });
       if (!sessionRes.ok) {
+        const errData = await sessionRes.json().catch(() => ({}));
         setAdminToken('');
         setAdminProfile(null);
+        if (!silentOnUnauthenticated) {
+          setAuthError(errData.error || 'Administrator session expired. Please sign in again.');
+        }
         setIsLoadingAdminData(false);
         return;
       }
@@ -100,7 +107,9 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
         setAuditLogs(Array.isArray(auditJson.records) ? auditJson.records : []);
       }
     } catch {
-      setAdminDataError('Unable to connect to the authorized admin API endpoints.');
+      if (!silentOnUnauthenticated) {
+        setAdminDataError('Unable to connect to the authorized admin API endpoints.');
+      }
     } finally {
       setIsLoadingAdminData(false);
     }
@@ -112,22 +121,9 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
 
   useEffect(() => {
     if (isOpen && activeTab === 'admin') {
-      void loadAuthorizedAdminData(adminToken);
+      void loadAuthorizedAdminData(adminToken || undefined, true);
     }
   }, [isOpen, activeTab, adminToken, loadAuthorizedAdminData]);
-
-  useEffect(() => {
-    if (isOpen && activeTab === 'agents' && publicAgents.length === 0) {
-      fetch(apiUrl('/api/ai/agents/public'))
-        .then((r) => r.json())
-        .then((d) => {
-          if (Array.isArray(d.agents) && d.agents.length > 0) {
-            setPublicAgents(d.agents);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [isOpen, activeTab, publicAgents.length]);
 
   if (!isOpen) return null;
 
@@ -140,7 +136,10 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
       const res = await fetch(apiUrl('/api/admin/auth/login'), {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({
           email: loginEmail.trim(),
           password: loginPassword,
@@ -162,16 +161,17 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
     }
   };
 
-  const handleAdminLogout = async () => {
-    try {
-      const headers: Record<string, string> = {};
-      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
-      await fetch(apiUrl('/api/admin/auth/logout'), {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-      });
-    } catch {}
+  const handleAdminLogout = () => {
+    const tokenToRevoke = adminToken;
+    void fetch(apiUrl('/api/admin/auth/logout'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        ...(tokenToRevoke ? { Authorization: `Bearer ${tokenToRevoke}` } : {}),
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    }).catch(() => {});
     setAdminToken('');
     setAdminProfile(null);
     setSolutionRequests([]);
@@ -180,29 +180,15 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
     setAdminDataError(null);
   };
 
-  const handleRunStudioBlueprint = async () => {
-    const idea = promptInput.trim();
-    if (!idea || studioGenerating) return;
+  const handleRunStudioSimulation = () => {
+    if (!promptInput.trim()) return;
     setStudioGenerating(true);
-    setStudioOutput(null);
-    setStudioProvider(null);
-    try {
-      const res = await fetch(apiUrl('/api/ai/studio/blueprint'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idea }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.blueprint) {
-        throw new Error(data.error || 'Unable to synthesize architecture blueprint.');
-      }
-      setStudioOutput(data.blueprint);
-      setStudioProvider(data.provider || 'ophireum-blueprint-engine');
-    } catch (err: any) {
-      setStudioOutput(`Error: ${err?.message || 'Blueprint API unavailable.'}`);
-    } finally {
+    setTimeout(() => {
       setStudioGenerating(false);
-    }
+      setStudioOutput(
+        `// Destria AI Studio Architecture Blueprint Preview\n// Prompt: "${promptInput}"\n\nimport React from 'react';\n\nexport const EnterpriseView: React.FC = () => {\n  return (\n    <section className="bg-slate-950 p-8 rounded-2xl border border-cyan-500/30 shadow-2xl">\n      <h2 className="text-xl font-bold text-white tracking-tight">DESTRIA NETWORK Distributed Hub</h2>\n      <p className="text-sm text-slate-400 mt-2">Verified Architecture Specification Blueprint</p>\n    </section>\n  );\n};`
+      );
+    }, 800);
   };
 
   return (
@@ -221,7 +207,9 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                   ENTERPRISE PLATFORM ARCHITECTURE
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400">Headquarters: {COMPANY_CONFIG.address.zone}</p>
+              <p className="text-[11px] text-slate-400">
+                {COMPANY_CONFIG.name} ({COMPANY_CONFIG.initials}) · Global Digital Operations
+              </p>
             </div>
           </div>
 
@@ -271,8 +259,8 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
             }`}
           >
             <Cpu className="w-3.5 h-3.5" />
-            <span>AI Agent Workforce (25 Roles)</span>
-            <span className="text-[10px] opacity-75 font-mono">A00–A24</span>
+            <span>AI Agent Workforce (12 Roles)</span>
+            <span className="text-[10px] opacity-75 font-mono">PHASE 5/7</span>
           </button>
 
           <button
@@ -308,17 +296,14 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                     <Lock className="w-3.5 h-3.5 text-[#00C2C7]" />
                     <span>Tenant Isolation: Active</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      navigateToPortalPath('/portal/login');
-                    }}
+                  <Link
+                    to={ROUTES.PORTAL.LOGIN}
+                    onClick={onClose}
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#00C2C7] hover:bg-[#00d8de] text-[#0B1220] text-xs font-semibold transition-colors cursor-pointer"
                   >
                     <span>Open Client Portal</span>
                     <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
+                  </Link>
                 </div>
               </div>
 
@@ -349,7 +334,7 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                         <span className="text-xs font-semibold text-white">
                           Phase 2: Production &amp; Core Engineering Build
                         </span>
-                        <p className="text-[11px] text-slate-400">KMC One West Aeropark production pipeline</p>
+                        <p className="text-[11px] text-slate-400">DESTRIA NETWORK engineering and production pipeline</p>
                       </div>
                     </div>
                     <span className="text-xs font-mono text-[#00C2C7] font-medium">In Progress</span>
@@ -359,30 +344,28 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div className="p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-2">
-                  <h4 className="text-xs font-mono uppercase text-slate-400">Dedicated Production Lead</h4>
-                  <div className="text-sm font-bold text-white">{COMPANY_CONFIG.founderCeo}</div>
+                  <h4 className="text-xs font-mono uppercase text-slate-400">Dedicated Solutions Desk</h4>
+                  <div className="text-sm font-bold text-white">
+                    {corporateIdentity.leadership.ceo.name} — {corporateIdentity.leadership.ceo.title}
+                  </div>
                   <a
-                    href={COMPANY_CONFIG.mobileLink}
+                    href={corporateIdentity.contact.telephone.href}
                     className="text-xs font-mono text-[#00C2C7] hover:underline flex items-center gap-1.5"
                   >
                     <Phone className="w-3.5 h-3.5" />
-                    <span>{COMPANY_CONFIG.mobile}</span>
+                    <span>{corporateIdentity.contact.telephone.display}</span>
                   </a>
+                  <div className="text-xs font-mono text-slate-400">{corporateIdentity.contact.email}</div>
                 </div>
 
                 <div className="p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-2">
-                  <h4 className="text-xs font-mono uppercase text-slate-400">Physical Studio Location</h4>
-                  <div className="text-sm font-bold text-white">{COMPANY_CONFIG.address.line1}</div>
-                  <div className="text-xs text-slate-300">{COMPANY_CONFIG.address.zone}</div>
-                  <a
-                    href={COMPANY_CONFIG.address.mapsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-xs text-[#00C2C7] hover:underline flex items-center gap-1 pt-1"
-                  >
-                    <MapPin className="w-3.5 h-3.5" />
-                    <span>Open Maps Navigation</span>
-                  </a>
+                  <h4 className="text-xs font-mono uppercase text-slate-400">Corporate Headquarters</h4>
+                  <div className="text-xs font-semibold text-white leading-relaxed">
+                    {corporateIdentity.headquarters.fullAddress}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {corporateIdentity.jurisdiction} · Executive briefings by prior appointment.
+                  </div>
                 </div>
               </div>
             </div>
@@ -392,7 +375,7 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
             <div className="space-y-6">
               <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
                 <span className="text-[11px] font-mono text-[#00C2C7] uppercase">
-                  Ophireum AI Studio Specification
+                  Destria AI Studio Specification
                 </span>
                 <h3 className="text-lg font-bold text-white mt-0.5">
                   Natural-Language Website &amp; Application Builder
@@ -417,7 +400,7 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                     className="flex-1 px-3.5 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#00C2C7]"
                   />
                   <button
-                    onClick={handleRunStudioBlueprint}
+                    onClick={handleRunStudioSimulation}
                     disabled={studioGenerating || !promptInput.trim()}
                     className="px-4 py-2.5 text-xs font-semibold text-[#0B1220] bg-[#00C2C7] hover:bg-[#00d6dc] disabled:opacity-50 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
@@ -426,19 +409,12 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                     ) : (
                       <Send className="w-3.5 h-3.5" />
                     )}
-                    <span>Generate Blueprint</span>
+                    <span>Generate Preview</span>
                   </button>
                 </div>
                 {studioOutput && (
-                  <div className="mt-4 p-4 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
-                    {studioProvider && (
-                      <div className="text-[10px] font-mono text-slate-400 uppercase">
-                        Synthesizer Engine: {studioProvider}
-                      </div>
-                    )}
-                    <pre className="font-mono text-xs text-[#00C2C7] whitespace-pre-wrap overflow-x-auto">
-                      {studioOutput}
-                    </pre>
+                  <div className="mt-4 p-4 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-[#00C2C7] overflow-x-auto">
+                    <pre>{studioOutput}</pre>
                   </div>
                 )}
               </div>
@@ -447,41 +423,21 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
 
           {activeTab === 'agents' && (
             <div className="space-y-6">
-              <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-start justify-between gap-4 flex-wrap">
+              <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-start justify-between">
                 <div>
                   <span className="text-[11px] font-mono text-[#00C2C7] uppercase">
-                    Governed Enterprise AI Workforce Registry
+                    Autonomous Workforce Architecture
                   </span>
                   <h3 className="text-lg font-bold text-white mt-0.5">
-                    {publicAgents.length > 0 ? `${publicAgents.length} Commissioned AI Workforce Agents (A00–A24)` : '25 Specialized Enterprise AI Agents'}
+                    12 Specialized AI Development Agents
                   </h3>
                   <p className="text-xs text-slate-300 mt-1 max-w-2xl">
-                    Operating strictly via server-side adapters (@google/genai SDK) with role allowlists, high-risk human approval queues, and immutable audit logs.
+                    Operating through server-side adapters (@google/genai SDK) within strict permission boundaries and immutable audit logs.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    navigateToAppPath('/admin');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#00C2C7] hover:bg-[#00d6dc] text-[#0B1220] text-xs font-semibold cursor-pointer"
-                >
-                  <span>Orchestrate in Admin Center</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {(publicAgents.length > 0
-                  ? publicAgents.map((a) => ({
-                      id: a.code,
-                      code: a.code,
-                      name: a.name,
-                      focus: `${a.department} — ${a.description}`,
-                      status: a.requiresHumanApproval ? 'Approval Gated' : 'Active',
-                    }))
-                  : aiAgentsData
-                ).map((agent) => (
+                {aiAgentsData.map((agent) => (
                   <div
                     key={agent.id}
                     className="p-4 rounded-xl bg-[#111827] border border-slate-800 flex flex-col justify-between space-y-3"
@@ -520,23 +476,19 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                     Super Administrator Operations Center
                   </h3>
                   <p className="text-xs text-slate-300 mt-1">
-                    Access to customer inquiries, solution requests, appointments, BI analytics, and AI workforce controls is protected by server-side RBAC.
+                    Access to customer inquiries, solution requests, appointments, and audit logs is strictly protected by server-side RBAC authentication.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      navigateToAppPath('/admin');
-                    }}
-                    className="px-3.5 py-2 rounded-lg bg-[#00C2C7] hover:bg-[#00d6dc] text-[#0B1220] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                <div className="flex items-center gap-2.5">
+                  <Link
+                    to={adminProfile ? ROUTES.ADMIN.DASHBOARD : ROUTES.ADMIN.LOGIN}
+                    onClick={onClose}
+                    className="px-3 py-1.5 rounded-lg border border-slate-700 hover:border-[#00C2C7]/60 text-slate-200 hover:text-white text-xs flex items-center gap-1.5 transition-colors"
                   >
-                    <span>Open Full Admin Command Center</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
-
+                    <span>Full Console</span>
+                    <ExternalLink className="w-3 h-3 text-[#00C2C7]" />
+                  </Link>
                   {adminProfile && (
                     <div className="flex items-center gap-3">
                       <div className="text-right text-xs">
@@ -579,7 +531,7 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                         required
                         value={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
-                        placeholder="admin@ophireum.com"
+                        placeholder="admin@organization.com"
                         className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white"
                       />
                     </div>
@@ -682,8 +634,8 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                             <tr className="border-b border-slate-800 text-slate-400 font-mono text-[11px]">
                               <th className="pb-2">REFERENCE</th>
                               <th className="pb-2">CLIENT &amp; ORG</th>
-                              <th className="pb-2">SERVICES</th>
-                              <th className="pb-2">ESTIMATE</th>
+                              <th className="pb-2">SOLUTIONS</th>
+                              <th className="pb-2">ASSESSMENT STATUS</th>
                               <th className="pb-2">EMAIL STATUS</th>
                             </tr>
                           </thead>
@@ -698,7 +650,9 @@ export const EnterpriseModal: React.FC<EnterpriseModalProps> = ({
                                   </span>
                                 </td>
                                 <td className="py-2.5 max-w-[200px] truncate">{reqItem.serviceTitle}</td>
-                                <td className="py-2.5 font-mono text-slate-300">{reqItem.estimatedBudget}</td>
+                                <td className="py-2.5 font-mono text-slate-300">
+                                  {reqItem.estimatedBudget || 'Subject to Formal Assessment'}
+                                </td>
                                 <td className="py-2.5 font-mono text-[11px] uppercase">
                                   {reqItem.emailDeliveryStatus}
                                 </td>

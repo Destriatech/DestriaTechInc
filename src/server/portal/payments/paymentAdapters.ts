@@ -1,28 +1,27 @@
 import crypto from 'crypto';
 import { PaymentProviderId, PortalCurrency } from '../types';
 
-export type PaymentIntegrationStatus =
-  | 'live_disabled_pending_credentials'
-  | 'sandbox_ready'
-  | 'deferred_merchant_onboarding';
-
-export interface PaymentProviderConfig {
-  id: PaymentProviderId;
+export interface PaymentProviderConfigView {
   provider: PaymentProviderId;
   displayName: string;
-  supportedCurrencies: PortalCurrency[];
-  integrationStatus: PaymentIntegrationStatus;
-  mode: 'disabled' | 'sandbox';
-  isEnabled: boolean;
-  liveEnabled: false; // Explicitly false until verified live merchant onboarding + compliance sign-off
-  requiresWebhookSignature: true;
+  category: 'card' | 'ewallet' | 'international' | 'bank';
   description: string;
-  readinessNote: string;
+  supportedCurrencies: PortalCurrency[];
+  paymentMethods: string[];
+  mode: 'disabled' | 'sandbox' | 'live';
+  isEnabled: boolean;
+  integrationStatus:
+    | 'configured_live'
+    | 'configured_sandbox'
+    | 'awaiting_credentials'
+    | 'deferred_merchant_onboarding';
+  webhookPath: string;
+  requiredEnvVars: string[];
+  lastVerifiedAt: string | null;
   unavailableMessage: string;
-  routedAcquirer?: 'xendit' | 'maya';
 }
 
-export interface InitiatePaymentRequest {
+export interface PaymentInitiationRequest {
   orderId: string;
   orderNumber: string;
   amountMinor: number;
@@ -30,1271 +29,1447 @@ export interface InitiatePaymentRequest {
   customerEmail: string;
   idempotencyKey: string;
   returnUrl: string;
+  cancelUrl?: string;
 }
 
-export interface InitiatePaymentResult {
+export interface PaymentInitiationResult {
+  initiated: boolean;
   provider: PaymentProviderId;
-  environment: 'disabled' | 'sandbox';
-  liveCharged: false;
+  environment: 'disabled' | 'sandbox' | 'live';
   providerTransactionId?: string;
   checkoutUrl?: string;
-  status: 'pending_gateway_activation' | 'sandbox_session_created';
+  httpStatus?: number;
   message: string;
 }
 
 export interface VerifiedWebhookPayload {
   verified: boolean;
-  provider: PaymentProviderId;
   providerEventId?: string;
-  providerTransactionId?: string;
   orderId?: string;
+  providerTransactionId?: string;
   amountMinor?: number;
   currency?: PortalCurrency;
   status?: 'paid' | 'failed' | 'refunded';
   error?: string;
 }
 
-export interface VerifyPaymentStatusResult {
+export interface PaymentStatusVerificationResult {
+  supported: boolean;
+  verified: boolean;
   provider: PaymentProviderId;
   providerTransactionId: string;
-  status: 'paid' | 'pending' | 'failed' | 'refunded' | 'unavailable';
-  liveVerified: boolean;
+  status: 'paid' | 'pending' | 'processing' | 'failed' | 'expired' | 'refunded' | 'unverified_provider_disabled' | 'verification_failed';
+  rawStatus?: string;
+  amountMinor?: number;
+  currency?: PortalCurrency;
+  httpStatus?: number;
   message: string;
 }
 
-export interface RefundPaymentResult {
+export interface PaymentRefundRequest {
+  providerTransactionId: string;
+  amountMinor: number;
+  currency: PortalCurrency;
+  reason: string;
+  idempotencyKey: string;
+}
+
+export interface PaymentRefundResult {
+  supported: boolean;
+  refunded: boolean;
   provider: PaymentProviderId;
-  accepted: boolean;
   providerRefundId?: string;
-  status: 'refund_requested_sandbox' | 'deferred_merchant_onboarding';
+  status: 'succeeded' | 'pending' | 'failed' | 'unsupported';
+  httpStatus?: number;
   message: string;
 }
+
+export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+export type GatewayFetchLike = FetchLike;
 
 export interface PaymentProviderAdapter {
-  readonly id: PaymentProviderId;
-  getConfig(): PaymentProviderConfig;
-  initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult>;
+  readonly provider: PaymentProviderId;
+  getConfig(): PaymentProviderConfigView;
+  initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult>;
   verifyWebhook(
     headers: Record<string, string | string[] | undefined>,
     rawBody: string,
     parsedBody: Record<string, unknown>
   ): VerifiedWebhookPayload;
-  verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult>;
-  initiateRefund(input: {
-    providerTransactionId: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-  }): Promise<RefundPaymentResult>;
+  verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult>;
+  initiateRefund(
+    providerTransactionIdOrReq: string | PaymentRefundRequest,
+    amountMinor?: number,
+    reason?: string
+  ): Promise<PaymentRefundResult>;
 }
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 
-function getHeaderValue(
-  headers: Record<string, string | string[] | undefined>,
-  name: string
-): string {
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getHeader(headers: Record<string, string | string[] | undefined>, name: string): string {
   const target = name.toLowerCase();
   for (const [k, v] of Object.entries(headers)) {
     if (k.toLowerCase() === target) {
-      return Array.isArray(v) ? v[0] || '' : v || '';
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
     }
   }
   return '';
 }
 
-function timingSafeHexEqual(a: string, b: string): boolean {
-  try {
-    const cleanA = a.replace(/^sha256=/i, '').trim().toLowerCase();
-    const cleanB = b.replace(/^sha256=/i, '').trim().toLowerCase();
-    const bufA = Buffer.from(cleanA, 'utf8');
-    const bufB = Buffer.from(cleanB, 'utf8');
-    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
-    return crypto.timingSafeEqual(bufA, bufB);
-  } catch {
-    return false;
-  }
+function formatMajorAmount(amountMinor: number): string {
+  return (amountMinor / 100).toFixed(2);
 }
 
-const MAX_WEBHOOK_TIMESTAMP_SKEW_MS = 5 * 60 * 1000;
-
-export function validateWebhookTimestampWindow(
-  headers: Record<string, string | string[] | undefined>,
-  nowMs = Date.now()
-): { ok: boolean; error?: string } {
-  const rawTs = (
-    getHeaderValue(headers, 'x-webhook-timestamp') ||
-    getHeaderValue(headers, 'paypal-transmission-time') ||
-    getHeaderValue(headers, 'x-maya-timestamp')
-  ).trim();
-  if (!rawTs) return { ok: true };
-
-  let parsedMs: number;
-  if (/^\d{10}$/.test(rawTs)) {
-    parsedMs = Number(rawTs) * 1000;
-  } else if (/^\d{13}$/.test(rawTs)) {
-    parsedMs = Number(rawTs);
-  } else {
-    parsedMs = Date.parse(rawTs);
+function normalizeProviderStatus(raw: string): PaymentStatusVerificationResult['status'] {
+  const s = raw.trim().toLowerCase();
+  if (['paid', 'settled', 'completed', 'succeeded', 'captured', 'payment_success'].includes(s)) {
+    return 'paid';
   }
+  if (['refunded', 'partially_refunded'].includes(s)) return 'refunded';
+  if (['expired', 'voided', 'cancelled', 'canceled'].includes(s)) return 'expired';
+  if (['failed', 'declined', 'payment_failed'].includes(s)) return 'failed';
+  if (['processing', 'authorized', 'approved', 'awaiting_capture'].includes(s)) return 'processing';
+  return 'pending';
+}
 
-  if (!Number.isFinite(parsedMs)) {
-    return { ok: false, error: 'Malformed webhook timestamp header.' };
-  }
-  if (Math.abs(nowMs - parsedMs) > MAX_WEBHOOK_TIMESTAMP_SKEW_MS) {
+async function fetchWithTimeout(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_GATEWAY_TIMEOUT_MS
+): Promise<{ ok: boolean; status: number; body: Record<string, any>; rawError?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, { ...init, signal: controller.signal });
+    const body = (await response.json().catch(() => ({}))) as Record<string, any>;
+    return { ok: response.ok, status: response.status, body };
+  } catch (err: any) {
+    const isTimeout = err?.name === 'AbortError' || /abort|timeout/i.test(String(err?.message || ''));
     return {
       ok: false,
-      error: 'Webhook timestamp outside allowed 5-minute replay tolerance window.',
+      status: 0,
+      body: {},
+      rawError: isTimeout
+        ? `Payment gateway request timed out after ${timeoutMs}ms.`
+        : err?.message || 'Network failure communicating with payment gateway.',
     };
+  } finally {
+    clearTimeout(timer);
   }
-  return { ok: true };
 }
 
-function verifyHmacSha256Webhook(
-  provider: PaymentProviderId,
-  signatureHeaderName: string,
-  secretEnvVar: string,
-  headers: Record<string, string | string[] | undefined>,
-  rawBody: string,
-  parsedBody: Record<string, unknown>,
-  altSignatureHeaderNames: string[] = []
-): VerifiedWebhookPayload {
-  if (typeof rawBody !== 'string' || rawBody.length === 0) {
-    return {
-      verified: false,
-      provider,
-      error: 'Original raw request payload is required for cryptographic webhook verification.',
-    };
+function normalizeRefundArgs(
+  providerTransactionIdOrReq: string | PaymentRefundRequest,
+  amountMinor?: number,
+  reason?: string
+): PaymentRefundRequest {
+  if (typeof providerTransactionIdOrReq === 'object') {
+    return providerTransactionIdOrReq;
   }
-
-  const tsCheck = validateWebhookTimestampWindow(headers);
-  if (!tsCheck.ok) {
-    return {
-      verified: false,
-      provider,
-      error: tsCheck.error || 'Webhook replay timestamp check failed.',
-    };
-  }
-
-  const secret = (process.env[secretEnvVar] || process.env[`${secretEnvVar}_TEST`] || '').trim();
-  if (!secret) {
-    return {
-      verified: false,
-      provider,
-      error: `Webhook secret (${secretEnvVar}) is not configured. Refusing unauthenticated webhook.`,
-    };
-  }
-
-  let providedSig = getHeaderValue(headers, signatureHeaderName);
-  if (!providedSig) {
-    for (const altHeader of altSignatureHeaderNames) {
-      providedSig = getHeaderValue(headers, altHeader);
-      if (providedSig) break;
-    }
-  }
-  if (!providedSig) {
-    return {
-      verified: false,
-      provider,
-      error: `Missing required signature header: ${signatureHeaderName}`,
-    };
-  }
-
-  const expectedSig = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-  if (!timingSafeHexEqual(providedSig, expectedSig)) {
-    return {
-      verified: false,
-      provider,
-      error: 'Webhook HMAC-SHA256 signature verification failed.',
-    };
-  }
-
-  const providerEventId = String(parsedBody.eventId || parsedBody.id || '').trim();
-  const providerTransactionId = String(
-    parsedBody.transactionId || parsedBody.paymentId || providerEventId
-  ).trim();
-  const orderId = String(parsedBody.orderId || parsedBody.external_id || '').trim();
-  const amountMinor = Number(parsedBody.amountMinor);
-  const currency = parsedBody.currency === 'PHP' ? 'PHP' : parsedBody.currency === 'USD' ? 'USD' : undefined;
-  const rawStatus = String(parsedBody.status || '').toLowerCase();
-  const status =
-    rawStatus === 'paid' || rawStatus === 'succeeded' || rawStatus === 'completed'
-      ? 'paid'
-      : rawStatus === 'failed'
-        ? 'failed'
-        : rawStatus === 'refunded'
-          ? 'refunded'
-          : undefined;
-
-  if (!providerEventId || !orderId || !Number.isInteger(amountMinor) || amountMinor <= 0 || !currency || !status) {
-    return {
-      verified: false,
-      provider,
-      error: 'Webhook payload missing required verified fields (eventId, orderId, amountMinor, currency, status).',
-    };
-  }
-
   return {
-    verified: true,
-    provider,
-    providerEventId,
-    providerTransactionId,
-    orderId,
-    amountMinor,
-    currency,
-    status,
+    providerTransactionId: providerTransactionIdOrReq,
+    amountMinor: Number(amountMinor || 0),
+    currency: 'PHP',
+    reason: reason || 'Authorized operations refund',
+    idempotencyKey: `refund-${providerTransactionIdOrReq}-${amountMinor || 0}`,
   };
 }
 
-/**
- * Xendit Sandbox/Production Adapter (PHP & USD invoices via Xendit v2 API).
- * Live charges stay strictly locked off until live_payments_enabled = true and live onboarding completes.
- */
-class XenditPaymentAdapter implements PaymentProviderAdapter {
-  readonly id: PaymentProviderId = 'xendit';
-
-  private getSecretKey(): string {
-    return (process.env.XENDIT_SECRET_KEY_TEST || '').trim();
-  }
-
-  private getWebhookToken(): string {
-    return (
-      process.env.XENDIT_WEBHOOK_SECRET ||
-      process.env.XENDIT_CALLBACK_TOKEN ||
-      process.env.XENDIT_WEBHOOK_TOKEN_TEST ||
-      process.env.XENDIT_CALLBACK_TOKEN_TEST ||
-      process.env.XENDIT_WEBHOOK_SECRET_TEST ||
-      ''
-    ).trim();
-  }
-
-  getConfig(): PaymentProviderConfig {
-    const sandboxReady = Boolean(this.getSecretKey() && this.getWebhookToken());
-    const note = sandboxReady
-      ? 'Xendit sandbox credentials configured. Live production billing remains disabled.'
-      : 'Awaiting XENDIT_SECRET_KEY_TEST and XENDIT_WEBHOOK_SECRET for sandbox activation.';
-    return {
-      id: 'xendit',
-      provider: 'xendit',
-      displayName: 'Xendit',
-      supportedCurrencies: ['PHP', 'USD'],
-      integrationStatus: sandboxReady ? 'sandbox_ready' : 'live_disabled_pending_credentials',
-      mode: sandboxReady ? 'sandbox' : 'disabled',
-      isEnabled: sandboxReady,
-      liveEnabled: false,
-      requiresWebhookSignature: true,
-      description: 'Xendit invoice, e-wallet, bank transfer, and card acquiring checkout.',
-      readinessNote: note,
-      unavailableMessage: note,
-    };
-  }
-
-  async initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult> {
-    const secretKey = this.getSecretKey();
-    if (!secretKey) {
-      return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: 'Xendit sandbox key not configured. Order recorded as Pending Payment.',
-      };
-    }
-
-    try {
-      const authHeader = `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`;
-      const response = await fetch('https://api.xendit.co/v2/invoices', {
-        method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': req.idempotencyKey,
-        },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        body: JSON.stringify({
-          external_id: req.orderId,
-          amount: Math.round(req.amountMinor / 100),
-          currency: req.currency,
-          payer_email: req.customerEmail,
-          description: `Ophireum Order ${req.orderNumber}`,
-          success_redirect_url: req.returnUrl,
-          failure_redirect_url: req.returnUrl,
-        }),
-      });
-      const json: any = await response.json().catch(() => ({}));
-      if (response.ok && json?.invoice_url) {
-        return {
-          provider: this.id,
-          environment: 'sandbox',
-          liveCharged: false,
-          providerTransactionId: String(json.id || ''),
-          checkoutUrl: String(json.invoice_url),
-          status: 'sandbox_session_created',
-          message: 'Xendit sandbox invoice session created. No live charge collected.',
-        };
-      }
-      return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: `Xendit sandbox API returned status ${response.status}; order remains Pending Payment.`,
-      };
-    } catch {
-      return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: 'Xendit sandbox endpoint unreachable; order safely saved as Pending Payment.',
-      };
-    }
-  }
-
-  verifyWebhook(
+function buildWebhookVerifier(
+  secretEnvVars: string[],
+  signatureHeader: string,
+  scheme: 'hmac_sha256' | 'static_token'
+) {
+  return (
     headers: Record<string, string | string[] | undefined>,
     rawBody: string,
     parsedBody: Record<string, unknown>
-  ): VerifiedWebhookPayload {
-    if (typeof rawBody !== 'string' || rawBody.length === 0) {
+  ): VerifiedWebhookPayload => {
+    const secret = secretEnvVars
+      .map((name) => (process.env[name] || '').trim())
+      .find(Boolean);
+    if (!secret) {
       return {
         verified: false,
-        provider: this.id,
-        error: 'Original raw request payload is required for Xendit webhook verification.',
+        error: `Webhook verification secret (${secretEnvVars[0]}) is not configured on the server.`,
       };
     }
-    const tsCheck = validateWebhookTimestampWindow(headers);
-    if (!tsCheck.ok) {
-      return {
-        verified: false,
-        provider: this.id,
-        error: tsCheck.error || 'Xendit webhook timestamp validation failed.',
-      };
+    const provided = getHeader(headers, signatureHeader).trim();
+    if (!provided) {
+      return { verified: false, error: `Missing webhook signature header: ${signatureHeader}` };
     }
-    const callbackToken = this.getWebhookToken();
-    const xCallbackToken = getHeaderValue(headers, 'x-callback-token');
-    if (callbackToken && xCallbackToken && timingSafeHexEqual(xCallbackToken, callbackToken)) {
-      const providerEventId = String(parsedBody.id || parsedBody.eventId || '').trim();
-      const orderId = String(parsedBody.external_id || parsedBody.orderId || '').trim();
-      const amountMinor =
-        typeof parsedBody.amountMinor === 'number'
-          ? parsedBody.amountMinor
-          : typeof parsedBody.amount === 'number'
-            ? Math.round(parsedBody.amount * 100)
-            : NaN;
-      const currency = parsedBody.currency === 'PHP' ? 'PHP' : parsedBody.currency === 'USD' ? 'USD' : undefined;
-      const rawStatus = String(parsedBody.status || '').toUpperCase();
-      const status =
-        rawStatus === 'PAID' || rawStatus === 'SETTLED'
-          ? 'paid'
-          : rawStatus === 'EXPIRED' || rawStatus === 'FAILED'
-            ? 'failed'
-            : rawStatus === 'REFUNDED'
-              ? 'refunded'
-              : undefined;
-      if (providerEventId && orderId && Number.isInteger(amountMinor) && amountMinor > 0 && currency && status) {
-        return {
-          verified: true,
-          provider: this.id,
-          providerEventId,
-          providerTransactionId: providerEventId,
-          orderId,
-          amountMinor,
-          currency,
-          status,
-        };
-      }
+    let valid = false;
+    if (scheme === 'static_token') {
+      valid = constantTimeEquals(provided, secret);
+    } else {
+      const expectedHmac = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+      const cleanProvided = provided.replace(/^sha256=/i, '');
+      valid = constantTimeEquals(cleanProvided, expectedHmac);
     }
+    if (!valid) {
+      return { verified: false, error: 'Webhook signature verification failed.' };
+    }
+    const providerEventId = String(parsedBody.eventId || parsedBody.id || '').trim();
+    const orderId = String(parsedBody.orderId || parsedBody.external_id || '').trim();
+    const providerTransactionId = String(
+      parsedBody.transactionId || parsedBody.payment_id || providerEventId
+    ).trim();
+    const amountMinor = Number(parsedBody.amountMinor);
+    const currency =
+      parsedBody.currency === 'PHP' ? 'PHP' : parsedBody.currency === 'USD' ? 'USD' : undefined;
+    const rawStatus = String(parsedBody.status || '').toLowerCase();
+    const status =
+      rawStatus === 'paid' || rawStatus === 'succeeded' || rawStatus === 'completed' || rawStatus === 'settled'
+        ? 'paid'
+        : rawStatus === 'refunded'
+        ? 'refunded'
+        : rawStatus === 'failed' || rawStatus === 'expired'
+        ? 'failed'
+        : undefined;
 
-    return verifyHmacSha256Webhook(
-      this.id,
-      'x-ophireum-xendit-signature',
-      'XENDIT_WEBHOOK_SECRET',
-      headers,
-      rawBody,
-      parsedBody
-    );
-  }
-
-  async verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult> {
-    const secretKey = this.getSecretKey();
-    if (!secretKey) {
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: 'Xendit sandbox credentials not configured.',
-      };
+    if (!providerEventId || !orderId || !Number.isInteger(amountMinor) || amountMinor <= 0 || !currency || !status) {
+      return { verified: false, error: 'Webhook payload is missing required verified transaction fields.' };
     }
-    try {
-      const authHeader = `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`;
-      const res = await fetch(`https://api.xendit.co/v2/invoices/${encodeURIComponent(providerTransactionId)}`, {
-        headers: { Authorization: authHeader },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      const json: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        return {
-          provider: this.id,
-          providerTransactionId,
-          status: 'unavailable',
-          liveVerified: false,
-          message: `Xendit invoice lookup returned HTTP ${res.status}.`,
-        };
-      }
-      const raw = String(json.status || '').toUpperCase();
-      const status =
-        raw === 'PAID' || raw === 'SETTLED'
-          ? 'paid'
-          : raw === 'EXPIRED' || raw === 'FAILED'
-            ? 'failed'
-            : 'pending';
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status,
-        liveVerified: false,
-        message: `Xendit sandbox invoice status: ${raw || 'UNKNOWN'}`,
-      };
-    } catch {
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: 'Xendit sandbox status check unreachable.',
-      };
-    }
-  }
-
-  async initiateRefund(input: {
-    providerTransactionId: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-  }): Promise<RefundPaymentResult> {
-    const secretKey = this.getSecretKey();
-    if (!secretKey) {
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: 'Xendit sandbox credentials not configured for refund execution.',
-      };
-    }
-    try {
-      const authHeader = `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`;
-      const res = await fetch('https://api.xendit.co/refunds', {
-        method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        body: JSON.stringify({
-          invoice_id: input.providerTransactionId,
-          amount: Math.round(input.amountMinor / 100),
-          currency: input.currency,
-          reason: 'REQUESTED_BY_CUSTOMER',
-          metadata: { detail: input.reason.slice(0, 200) },
-        }),
-      });
-      const json: any = await res.json().catch(() => ({}));
-      if (res.ok && json?.id) {
-        return {
-          provider: this.id,
-          accepted: true,
-          providerRefundId: String(json.id),
-          status: 'refund_requested_sandbox',
-          message: `Xendit sandbox refund initiated (${json.id}).`,
-        };
-      }
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: `Xendit sandbox refund returned HTTP ${res.status}.`,
-      };
-    } catch {
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: 'Xendit sandbox refund endpoint unreachable.',
-      };
-    }
-  }
+    return {
+      verified: true,
+      providerEventId,
+      orderId,
+      providerTransactionId,
+      amountMinor,
+      currency,
+      status,
+    };
+  };
 }
 
-/**
- * PayPal Sandbox/Production Adapter (USD & PHP Orders v2 API).
- */
-class PayPalPaymentAdapter implements PaymentProviderAdapter {
-  readonly id: PaymentProviderId = 'paypal';
-
-  private getCredentials() {
+function resolveModeAndCredentials(spec: {
+  liveKeyEnvVar: string;
+  testKeyEnvVar: string;
+  liveWebhookEnvVar: string;
+  testWebhookEnvVar: string;
+  deferred?: boolean;
+}): {
+  mode: 'disabled' | 'sandbox' | 'live';
+  integrationStatus: PaymentProviderConfigView['integrationStatus'];
+  apiKey: string;
+} {
+  if (spec.deferred) {
     return {
-      clientId: (process.env.PAYPAL_CLIENT_ID_SANDBOX || '').trim(),
-      clientSecret: (process.env.PAYPAL_CLIENT_SECRET_SANDBOX || '').trim(),
-      webhookSecret: (
-        process.env.PAYPAL_WEBHOOK_SECRET_SANDBOX ||
-        process.env.PAYPAL_WEBHOOK_SECRET ||
-        ''
-      ).trim(),
+      mode: 'disabled',
+      integrationStatus: 'deferred_merchant_onboarding',
+      apiKey: '',
     };
   }
+  const liveEnabled = (process.env.PAYMENTS_LIVE_ENABLED || '').trim().toLowerCase() === 'true';
+  const liveKey = (process.env[spec.liveKeyEnvVar] || '').trim();
+  const liveWebhook = (process.env[spec.liveWebhookEnvVar] || '').trim();
+  if (liveEnabled && liveKey && liveWebhook) {
+    return { mode: 'live', integrationStatus: 'configured_live', apiKey: liveKey };
+  }
 
-  private async fetchAccessToken(): Promise<string | null> {
-    const { clientId, clientSecret } = this.getCredentials();
-    if (!clientId || !clientSecret) return null;
-    const tokenRes = await fetch('https://api-m.sandbox.paypal.com/v1/oauth2/token', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      body: 'grant_type=client_credentials',
+  const testKey = (process.env[spec.testKeyEnvVar] || '').trim();
+  const testWebhook = (process.env[spec.testWebhookEnvVar] || '').trim();
+  if (testKey && testWebhook) {
+    return { mode: 'sandbox', integrationStatus: 'configured_sandbox', apiKey: testKey };
+  }
+
+  return { mode: 'disabled', integrationStatus: 'awaiting_credentials', apiKey: '' };
+}
+
+function createXenditAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['XENDIT_WEBHOOK_TOKEN_LIVE', 'XENDIT_WEBHOOK_TOKEN_TEST'],
+    'x-callback-token',
+    'static_token'
+  );
+  const baseUrl = (process.env.XENDIT_API_BASE_URL || 'https://api.xendit.co').replace(/\/+$/, '');
+
+  const resolveAuth = () =>
+    resolveModeAndCredentials({
+      liveKeyEnvVar: 'XENDIT_SECRET_KEY_LIVE',
+      testKeyEnvVar: 'XENDIT_SECRET_KEY_TEST',
+      liveWebhookEnvVar: 'XENDIT_WEBHOOK_TOKEN_LIVE',
+      testWebhookEnvVar: 'XENDIT_WEBHOOK_TOKEN_TEST',
     });
-    const tokenJson: any = await tokenRes.json().catch(() => ({}));
-    return tokenRes.ok && tokenJson?.access_token ? String(tokenJson.access_token) : null;
-  }
 
-  getConfig(): PaymentProviderConfig {
-    const creds = this.getCredentials();
-    const sandboxReady = Boolean(creds.clientId && creds.clientSecret && creds.webhookSecret);
-    const note = sandboxReady
-      ? 'PayPal sandbox OAuth credentials configured. Live production billing remains disabled.'
-      : 'Awaiting PAYPAL_CLIENT_ID_SANDBOX, PAYPAL_CLIENT_SECRET_SANDBOX, and PAYPAL_WEBHOOK_SECRET.';
-    return {
-      id: 'paypal',
-      provider: 'paypal',
-      displayName: 'PayPal',
-      supportedCurrencies: ['USD', 'PHP'],
-      integrationStatus: sandboxReady ? 'sandbox_ready' : 'live_disabled_pending_credentials',
-      mode: sandboxReady ? 'sandbox' : 'disabled',
-      isEnabled: sandboxReady,
-      liveEnabled: false,
-      requiresWebhookSignature: true,
-      description: 'International PayPal account and PayPal card checkout.',
-      readinessNote: note,
-      unavailableMessage: note,
-    };
-  }
-
-  async initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult> {
-    try {
-      const accessToken = await this.fetchAccessToken();
-      if (!accessToken) {
+  return {
+    provider: 'xendit',
+    getConfig(): PaymentProviderConfigView {
+      const { mode, integrationStatus } = resolveAuth();
+      return {
+        provider: 'xendit',
+        displayName: 'Xendit (Philippines)',
+        category: 'ewallet',
+        description: 'Primary Philippine gateway supporting QR Ph, e-wallets, online banking, and cards upon merchant activation.',
+        supportedCurrencies: ['PHP'],
+        paymentMethods: ['QR Ph', 'GCash', 'Maya', 'Online Banking', 'Cards'],
+        mode,
+        isEnabled: mode !== 'disabled',
+        integrationStatus,
+        webhookPath: '/api/portal/webhooks/xendit',
+        requiredEnvVars: ['XENDIT_SECRET_KEY_TEST', 'XENDIT_WEBHOOK_TOKEN_TEST'],
+        lastVerifiedAt: null,
+        unavailableMessage:
+          'Xendit (Philippines) is awaiting verified merchant API credentials and webhook token configuration.',
+      };
+    },
+    async initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult> {
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
         return {
-          provider: this.id,
+          initiated: false,
+          provider: 'xendit',
           environment: 'disabled',
-          liveCharged: false,
-          status: 'pending_gateway_activation',
-          message: 'PayPal sandbox credentials not configured or OAuth unavailable. Order recorded as Pending Payment.',
+          message: this.getConfig().unavailableMessage,
+        };
+      }
+      if (!Number.isInteger(req.amountMinor) || req.amountMinor <= 0) {
+        return {
+          initiated: false,
+          provider: 'xendit',
+          environment: mode,
+          message: 'Payment amount must be a positive integer in minor currency units.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/v2/invoices`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          external_id: req.orderId,
+          amount: Number(formatMajorAmount(req.amountMinor)),
+          currency: req.currency,
+          payer_email: req.customerEmail,
+          description: `DESTRIA TECH INC Order ${req.orderNumber}`,
+          success_redirect_url: req.returnUrl,
+          failure_redirect_url: req.cancelUrl || req.returnUrl,
+        }),
+      });
+
+      const txnId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      const checkoutUrl = typeof res.body.invoice_url === 'string' ? res.body.invoice_url.trim() : '';
+
+      if (!res.ok || !txnId || !checkoutUrl) {
+        return {
+          initiated: false,
+          provider: 'xendit',
+          environment: mode,
+          httpStatus: res.status || undefined,
+          message:
+            res.rawError ||
+            res.body.message ||
+            `Xendit invoice creation failed (HTTP ${res.status}) or omitted hosted checkout URL.`,
         };
       }
 
-      const orderRes = await fetch('https://api-m.sandbox.paypal.com/v2/checkout/orders', {
+      return {
+        initiated: true,
+        provider: 'xendit',
+        environment: mode,
+        providerTransactionId: txnId,
+        checkoutUrl,
+        httpStatus: res.status,
+        message: `Xendit ${mode} hosted checkout session created.`,
+      };
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          verified: false,
+          provider: 'xendit',
+          providerTransactionId,
+          status: 'unverified_provider_disabled',
+          message: 'Xendit server-to-server status verification requires configured merchant API credentials.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/v2/invoices/${encodeURIComponent(providerTransactionId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Basic ${basicAuth}` },
+        }
+      );
+      if (!res.ok || typeof res.body.status !== 'string') {
+        return {
+          supported: true,
+          verified: false,
+          provider: 'xendit',
+          providerTransactionId,
+          status: 'verification_failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `Xendit status lookup failed (HTTP ${res.status}).`,
+        };
+      }
+      const normalized = normalizeProviderStatus(res.body.status);
+      const amountMinor =
+        typeof res.body.amount === 'number' && Number.isFinite(res.body.amount)
+          ? Math.round(res.body.amount * 100)
+          : undefined;
+      const currency = res.body.currency === 'PHP' || res.body.currency === 'USD' ? res.body.currency : undefined;
+      return {
+        supported: true,
+        verified: true,
+        provider: 'xendit',
+        providerTransactionId,
+        status: normalized,
+        rawStatus: res.body.status,
+        amountMinor,
+        currency,
+        httpStatus: res.status,
+        message: `Verified Xendit invoice status: ${res.body.status}.`,
+      };
+    },
+    async initiateRefund(
+      providerTransactionIdOrReq: string | PaymentRefundRequest,
+      amountMinor?: number,
+      reason?: string
+    ): Promise<PaymentRefundResult> {
+      const req = normalizeRefundArgs(providerTransactionIdOrReq, amountMinor, reason);
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          refunded: false,
+          provider: 'xendit',
+          status: 'unsupported',
+          message: 'Xendit refund processing requires configured merchant API credentials.',
+        };
+      }
+      if (!Number.isInteger(req.amountMinor) || req.amountMinor <= 0) {
+        return {
+          supported: true,
+          refunded: false,
+          provider: 'xendit',
+          status: 'failed',
+          message: 'Refund amount must be a positive integer in minor currency units.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/refunds`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          invoice_id: req.providerTransactionId,
+          amount: Number(formatMajorAmount(req.amountMinor)),
+          currency: req.currency,
+          reason: 'REQUESTED_BY_CUSTOMER',
+          metadata: { operationsReason: req.reason },
+        }),
+      });
+      const refundId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      if (!res.ok || !refundId) {
+        return {
+          supported: true,
+          refunded: false,
+          provider: 'xendit',
+          status: 'failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `Xendit refund failed (HTTP ${res.status}).`,
+        };
+      }
+      const rawStatus = String(res.body.status || 'SUCCEEDED').toLowerCase();
+      return {
+        supported: true,
+        refunded: rawStatus === 'succeeded' || rawStatus === 'pending',
+        provider: 'xendit',
+        providerRefundId: refundId,
+        status: rawStatus === 'pending' ? 'pending' : 'succeeded',
+        httpStatus: res.status,
+        message: `Xendit refund ${refundId} accepted (${res.body.status || 'SUCCEEDED'}).`,
+      };
+    },
+  };
+}
+
+function createPayPalAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['PAYPAL_WEBHOOK_SECRET_LIVE', 'PAYPAL_WEBHOOK_SECRET_SANDBOX'],
+    'x-paypal-webhook-signature',
+    'hmac_sha256'
+  );
+
+  const resolveAuth = () => {
+    const resolved = resolveModeAndCredentials({
+      liveKeyEnvVar: 'PAYPAL_CLIENT_SECRET_LIVE',
+      testKeyEnvVar: 'PAYPAL_CLIENT_SECRET_SANDBOX',
+      liveWebhookEnvVar: 'PAYPAL_WEBHOOK_SECRET_LIVE',
+      testWebhookEnvVar: 'PAYPAL_WEBHOOK_SECRET_SANDBOX',
+    });
+    const clientId = (
+      (resolved.mode === 'live'
+        ? process.env.PAYPAL_CLIENT_ID_LIVE || process.env.PAYPAL_CLIENT_ID
+        : process.env.PAYPAL_CLIENT_ID_SANDBOX || process.env.PAYPAL_CLIENT_ID || 'sandbox-client') || ''
+    ).trim();
+    const baseUrl = (
+      resolved.mode === 'live'
+        ? process.env.PAYPAL_API_BASE_URL || 'https://api-m.paypal.com'
+        : process.env.PAYPAL_API_BASE_URL || 'https://api-m.sandbox.paypal.com'
+    ).replace(/\/+$/, '');
+    return { ...resolved, clientId, baseUrl };
+  };
+
+  async function obtainAccessToken(baseUrl: string, clientId: string, clientSecret: string): Promise<string | null> {
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    const tokenRes = await fetchWithTimeout(fetchImpl, `${baseUrl}/v1/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'grant_type=client_credentials',
+    });
+    if (!tokenRes.ok || typeof tokenRes.body.access_token !== 'string') return null;
+    return tokenRes.body.access_token.trim() || null;
+  }
+
+  return {
+    provider: 'paypal',
+    getConfig(): PaymentProviderConfigView {
+      const { mode, integrationStatus } = resolveAuth();
+      return {
+        provider: 'paypal',
+        displayName: 'PayPal',
+        category: 'international',
+        description: 'International hosted checkout supporting USD and PHP commercial settlements.',
+        supportedCurrencies: ['USD', 'PHP'],
+        paymentMethods: ['PayPal Balance', 'International Cards'],
+        mode,
+        isEnabled: mode !== 'disabled',
+        integrationStatus,
+        webhookPath: '/api/portal/webhooks/paypal',
+        requiredEnvVars: ['PAYPAL_CLIENT_SECRET_SANDBOX', 'PAYPAL_WEBHOOK_SECRET_SANDBOX'],
+        lastVerifiedAt: null,
+        unavailableMessage:
+          'PayPal hosted checkout is awaiting verified merchant API credentials and webhook secret configuration.',
+      };
+    },
+    async initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult> {
+      const { mode, apiKey, clientId, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          initiated: false,
+          provider: 'paypal',
+          environment: 'disabled',
+          message: this.getConfig().unavailableMessage,
+        };
+      }
+      const accessToken = await obtainAccessToken(baseUrl, clientId, apiKey);
+      if (!accessToken) {
+        return {
+          initiated: false,
+          provider: 'paypal',
+          environment: mode,
+          message: 'PayPal OAuth2 token acquisition failed.',
+        };
+      }
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/v2/checkout/orders`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
           'PayPal-Request-Id': req.idempotencyKey,
         },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({
           intent: 'CAPTURE',
           purchase_units: [
             {
               reference_id: req.orderId,
-              invoice_id: req.orderNumber,
+              custom_id: req.orderNumber,
               amount: {
                 currency_code: req.currency,
-                value: (req.amountMinor / 100).toFixed(2),
+                value: formatMajorAmount(req.amountMinor),
               },
             },
           ],
           application_context: {
+            brand_name: 'DESTRIA TECH INC',
             return_url: req.returnUrl,
-            cancel_url: req.returnUrl,
+            cancel_url: req.cancelUrl || req.returnUrl,
           },
         }),
       });
-      const orderJson: any = await orderRes.json().catch(() => ({}));
-      const approveLink = Array.isArray(orderJson?.links)
-        ? orderJson.links.find((l: any) => l.rel === 'approve')?.href
-        : undefined;
-      if (orderRes.ok && approveLink) {
+      const txnId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      const approveLink = Array.isArray(res.body.links)
+        ? res.body.links.find((l: any) => l?.rel === 'approve' && typeof l?.href === 'string')?.href
+        : '';
+      if (!res.ok || !txnId || !approveLink) {
         return {
-          provider: this.id,
-          environment: 'sandbox',
-          liveCharged: false,
-          providerTransactionId: String(orderJson.id || ''),
-          checkoutUrl: String(approveLink),
-          status: 'sandbox_session_created',
-          message: 'PayPal sandbox checkout order created. No live charge collected.',
+          initiated: false,
+          provider: 'paypal',
+          environment: mode,
+          httpStatus: res.status || undefined,
+          message:
+            res.rawError ||
+            res.body.message ||
+            `PayPal order creation failed (HTTP ${res.status}) or omitted approval URL.`,
         };
       }
       return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: `PayPal sandbox order API returned status ${orderRes.status}.`,
+        initiated: true,
+        provider: 'paypal',
+        environment: mode,
+        providerTransactionId: txnId,
+        checkoutUrl: approveLink,
+        httpStatus: res.status,
+        message: `PayPal ${mode} hosted checkout order created.`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: 'PayPal sandbox unreachable; order safely saved as Pending Payment.',
-      };
-    }
-  }
-
-  verifyWebhook(
-    headers: Record<string, string | string[] | undefined>,
-    rawBody: string,
-    parsedBody: Record<string, unknown>
-  ): VerifiedWebhookPayload {
-    return verifyHmacSha256Webhook(
-      this.id,
-      'x-ophireum-paypal-signature',
-      'PAYPAL_WEBHOOK_SECRET',
-      headers,
-      rawBody,
-      parsedBody,
-      ['paypal-transmission-sig']
-    );
-  }
-
-  async verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult> {
-    try {
-      const accessToken = await this.fetchAccessToken();
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      const { mode, apiKey, clientId, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          verified: false,
+          provider: 'paypal',
+          providerTransactionId,
+          status: 'unverified_provider_disabled',
+          message: 'PayPal server-to-server verification requires active API credentials.',
+        };
+      }
+      const accessToken = await obtainAccessToken(baseUrl, clientId, apiKey);
       if (!accessToken) {
         return {
-          provider: this.id,
+          supported: true,
+          verified: false,
+          provider: 'paypal',
           providerTransactionId,
-          status: 'unavailable',
-          liveVerified: false,
-          message: 'PayPal sandbox credentials not configured.',
+          status: 'verification_failed',
+          message: 'PayPal OAuth2 authentication failed during status verification.',
         };
       }
-      const res = await fetch(
-        `https://api-m.sandbox.paypal.com/v2/checkout/orders/${encodeURIComponent(providerTransactionId)}`,
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/v2/checkout/orders/${encodeURIComponent(providerTransactionId)}`,
         {
+          method: 'GET',
           headers: { Authorization: `Bearer ${accessToken}` },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         }
       );
-      const json: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || typeof res.body.status !== 'string') {
         return {
-          provider: this.id,
+          supported: true,
+          verified: false,
+          provider: 'paypal',
           providerTransactionId,
-          status: 'unavailable',
-          liveVerified: false,
-          message: `PayPal sandbox lookup returned HTTP ${res.status}.`,
+          status: 'verification_failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `PayPal order lookup failed (HTTP ${res.status}).`,
         };
       }
-      const raw = String(json.status || '').toUpperCase();
-      const status =
-        raw === 'COMPLETED' ? 'paid' : raw === 'VOIDED' ? 'failed' : 'pending';
+      const unitAmt = res.body.purchase_units?.[0]?.amount;
+      const amountMinor =
+        unitAmt?.value && Number.isFinite(Number(unitAmt.value))
+          ? Math.round(Number(unitAmt.value) * 100)
+          : undefined;
+      const currency =
+        unitAmt?.currency_code === 'PHP' || unitAmt?.currency_code === 'USD'
+          ? unitAmt.currency_code
+          : undefined;
       return {
-        provider: this.id,
+        supported: true,
+        verified: true,
+        provider: 'paypal',
         providerTransactionId,
-        status,
-        liveVerified: false,
-        message: `PayPal sandbox order status: ${raw || 'UNKNOWN'}`,
+        status: normalizeProviderStatus(res.body.status),
+        rawStatus: res.body.status,
+        amountMinor,
+        currency,
+        httpStatus: res.status,
+        message: `Verified PayPal order status: ${res.body.status}.`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: 'PayPal sandbox status check unreachable.',
-      };
-    }
-  }
-
-  async initiateRefund(input: {
-    providerTransactionId: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-  }): Promise<RefundPaymentResult> {
-    try {
-      const accessToken = await this.fetchAccessToken();
+    },
+    async initiateRefund(
+      providerTransactionIdOrReq: string | PaymentRefundRequest,
+      amountMinor?: number,
+      reason?: string
+    ): Promise<PaymentRefundResult> {
+      const req = normalizeRefundArgs(providerTransactionIdOrReq, amountMinor, reason);
+      const { mode, apiKey, clientId, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          refunded: false,
+          provider: 'paypal',
+          status: 'unsupported',
+          message: 'PayPal refund processing requires configured merchant credentials.',
+        };
+      }
+      const accessToken = await obtainAccessToken(baseUrl, clientId, apiKey);
       if (!accessToken) {
         return {
-          provider: this.id,
-          accepted: false,
-          status: 'deferred_merchant_onboarding',
-          message: 'PayPal sandbox credentials not configured for refund execution.',
+          supported: true,
+          refunded: false,
+          provider: 'paypal',
+          status: 'failed',
+          message: 'PayPal OAuth2 authentication failed during refund processing.',
         };
       }
-      const res = await fetch(
-        `https://api-m.sandbox.paypal.com/v2/payments/captures/${encodeURIComponent(input.providerTransactionId)}/refund`,
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/v2/payments/captures/${encodeURIComponent(req.providerTransactionId)}/refund`,
         {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
+            'PayPal-Request-Id': req.idempotencyKey,
           },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           body: JSON.stringify({
             amount: {
-              value: (input.amountMinor / 100).toFixed(2),
-              currency_code: input.currency,
+              value: formatMajorAmount(req.amountMinor),
+              currency_code: req.currency,
             },
-            note_to_payer: input.reason.slice(0, 255),
+            note_to_payer: req.reason.slice(0, 255),
           }),
         }
       );
-      const json: any = await res.json().catch(() => ({}));
-      if (res.ok && json?.id) {
+      const refundId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      if (!res.ok || !refundId) {
         return {
-          provider: this.id,
-          accepted: true,
-          providerRefundId: String(json.id),
-          status: 'refund_requested_sandbox',
-          message: `PayPal sandbox refund initiated (${json.id}).`,
+          supported: true,
+          refunded: false,
+          provider: 'paypal',
+          status: 'failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `PayPal refund failed (HTTP ${res.status}).`,
         };
       }
+      const rawStatus = String(res.body.status || 'COMPLETED').toLowerCase();
       return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: `PayPal sandbox refund returned HTTP ${res.status}.`,
+        supported: true,
+        refunded: rawStatus === 'completed' || rawStatus === 'pending',
+        provider: 'paypal',
+        providerRefundId: refundId,
+        status: rawStatus === 'pending' ? 'pending' : 'succeeded',
+        httpStatus: res.status,
+        message: `PayPal refund ${refundId} processed (${res.body.status || 'COMPLETED'}).`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: 'PayPal sandbox refund endpoint unreachable.',
-      };
-    }
-  }
+    },
+  };
 }
 
-/**
- * Maya Checkout Sandbox Adapter (PHP Maya Business Checkout v1 API).
- */
-class MayaPaymentAdapter implements PaymentProviderAdapter {
-  readonly id: PaymentProviderId = 'maya';
+function createMayaAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['MAYA_WEBHOOK_SECRET_LIVE', 'MAYA_WEBHOOK_SECRET_TEST'],
+    'x-maya-signature',
+    'hmac_sha256'
+  );
 
-  private getCredentials() {
-    return {
-      publicKey: (process.env.MAYA_PUBLIC_KEY_SANDBOX || process.env.MAYA_PUBLIC_KEY_TEST || '').trim(),
-      secretKey: (process.env.MAYA_SECRET_KEY_SANDBOX || process.env.MAYA_SECRET_KEY_TEST || '').trim(),
-      webhookSecret: (
-        process.env.MAYA_WEBHOOK_SECRET_SANDBOX ||
-        process.env.MAYA_WEBHOOK_SECRET_TEST ||
-        process.env.MAYA_WEBHOOK_SECRET ||
-        ''
-      ).trim(),
-    };
-  }
+  const resolveAuth = () => {
+    const resolved = resolveModeAndCredentials({
+      liveKeyEnvVar: 'MAYA_SECRET_KEY_LIVE',
+      testKeyEnvVar: 'MAYA_SECRET_KEY_TEST',
+      liveWebhookEnvVar: 'MAYA_WEBHOOK_SECRET_LIVE',
+      testWebhookEnvVar: 'MAYA_WEBHOOK_SECRET_TEST',
+    });
+    const baseUrl = (
+      resolved.mode === 'live'
+        ? process.env.MAYA_API_BASE_URL || 'https://pg.paymaya.com'
+        : process.env.MAYA_API_BASE_URL || 'https://pg-sandbox.paymaya.com'
+    ).replace(/\/+$/, '');
+    return { ...resolved, baseUrl };
+  };
 
-  getConfig(): PaymentProviderConfig {
-    const creds = this.getCredentials();
-    const sandboxReady = Boolean(creds.publicKey && creds.webhookSecret);
-    const note = sandboxReady
-      ? 'Maya sandbox credentials configured. Live production billing remains disabled.'
-      : 'Awaiting MAYA_PUBLIC_KEY_SANDBOX and MAYA_WEBHOOK_SECRET.';
-    return {
-      id: 'maya',
-      provider: 'maya',
-      displayName: 'Maya',
-      supportedCurrencies: ['PHP'],
-      integrationStatus: sandboxReady ? 'sandbox_ready' : 'live_disabled_pending_credentials',
-      mode: sandboxReady ? 'sandbox' : 'disabled',
-      isEnabled: sandboxReady,
-      liveEnabled: false,
-      requiresWebhookSignature: true,
-      description: 'Maya Wallet, QR Ph, and Maya Card Checkout for Philippines.',
-      readinessNote: note,
-      unavailableMessage: note,
-    };
-  }
-
-  async initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult> {
-    const { publicKey } = this.getCredentials();
-    if (!publicKey) {
+  return {
+    provider: 'maya',
+    getConfig(): PaymentProviderConfigView {
+      const { mode, integrationStatus } = resolveAuth();
       return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: 'Maya sandbox key not configured. Order recorded as Pending Payment.',
+        provider: 'maya',
+        displayName: 'Maya Checkout',
+        category: 'ewallet',
+        description: 'Direct Maya Wallet, QR Ph, and card checkout prepared for Philippine merchant settlements.',
+        supportedCurrencies: ['PHP'],
+        paymentMethods: ['Maya Wallet', 'QR Ph', 'Cards'],
+        mode,
+        isEnabled: mode !== 'disabled',
+        integrationStatus,
+        webhookPath: '/api/portal/webhooks/maya',
+        requiredEnvVars: ['MAYA_SECRET_KEY_TEST', 'MAYA_WEBHOOK_SECRET_TEST'],
+        lastVerifiedAt: null,
+        unavailableMessage:
+          'Maya Checkout is awaiting verified merchant API credentials and webhook secret configuration.',
       };
-    }
-    try {
-      const response = await fetch('https://pg-sandbox.paymaya.com/checkout/v1/checkouts', {
+    },
+    async initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult> {
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          initiated: false,
+          provider: 'maya',
+          environment: 'disabled',
+          message: this.getConfig().unavailableMessage,
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/checkout/v1/checkouts`, {
         method: 'POST',
         headers: {
-          Authorization: `Basic ${Buffer.from(`${publicKey}:`).toString('base64')}`,
+          Authorization: `Basic ${basicAuth}`,
           'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
         },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({
           totalAmount: {
-            value: Number((req.amountMinor / 100).toFixed(2)),
-            currency: 'PHP',
+            value: Number(formatMajorAmount(req.amountMinor)),
+            currency: req.currency,
           },
+          buyer: { contact: { email: req.customerEmail } },
           requestReferenceNumber: req.orderId,
           redirectUrl: {
             success: req.returnUrl,
-            failure: req.returnUrl,
-            cancel: req.returnUrl,
+            failure: req.cancelUrl || req.returnUrl,
+            cancel: req.cancelUrl || req.returnUrl,
           },
         }),
       });
-      const json: any = await response.json().catch(() => ({}));
-      if (response.ok && json?.redirectUrl) {
+      const txnId = typeof res.body.checkoutId === 'string' ? res.body.checkoutId.trim() : '';
+      const checkoutUrl = typeof res.body.redirectUrl === 'string' ? res.body.redirectUrl.trim() : '';
+      if (!res.ok || !txnId || !checkoutUrl) {
         return {
-          provider: this.id,
-          environment: 'sandbox',
-          liveCharged: false,
-          providerTransactionId: String(json.checkoutId || ''),
-          checkoutUrl: String(json.redirectUrl),
-          status: 'sandbox_session_created',
-          message: 'Maya sandbox checkout session created. No live charge collected.',
+          initiated: false,
+          provider: 'maya',
+          environment: mode,
+          httpStatus: res.status || undefined,
+          message:
+            res.rawError ||
+            res.body.message ||
+            `Maya checkout creation failed (HTTP ${res.status}) or omitted redirect URL.`,
         };
       }
       return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: `Maya sandbox API returned status ${response.status}.`,
+        initiated: true,
+        provider: 'maya',
+        environment: mode,
+        providerTransactionId: txnId,
+        checkoutUrl,
+        httpStatus: res.status,
+        message: `Maya ${mode} hosted checkout session created.`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: 'Maya sandbox unreachable; order safely saved as Pending Payment.',
-      };
-    }
-  }
-
-  verifyWebhook(
-    headers: Record<string, string | string[] | undefined>,
-    rawBody: string,
-    parsedBody: Record<string, unknown>
-  ): VerifiedWebhookPayload {
-    return verifyHmacSha256Webhook(
-      this.id,
-      'x-ophireum-maya-signature',
-      'MAYA_WEBHOOK_SECRET',
-      headers,
-      rawBody,
-      parsedBody,
-      ['x-maya-signature']
-    );
-  }
-
-  async verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult> {
-    const { secretKey } = this.getCredentials();
-    if (!secretKey) {
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: 'MAYA_SECRET_KEY_SANDBOX not configured for payment status verification.',
-      };
-    }
-    try {
-      const res = await fetch(
-        `https://pg-sandbox.paymaya.com/payments/v1/payments/${encodeURIComponent(providerTransactionId)}`,
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          verified: false,
+          provider: 'maya',
+          providerTransactionId,
+          status: 'unverified_provider_disabled',
+          message: 'Maya server-to-server status verification requires configured merchant credentials.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/payments/v1/payments/${encodeURIComponent(providerTransactionId)}`,
         {
-          headers: {
-            Authorization: `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`,
-          },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          method: 'GET',
+          headers: { Authorization: `Basic ${basicAuth}` },
         }
       );
-      const json: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || typeof res.body.status !== 'string') {
         return {
-          provider: this.id,
+          supported: true,
+          verified: false,
+          provider: 'maya',
           providerTransactionId,
-          status: 'unavailable',
-          liveVerified: false,
-          message: `Maya sandbox lookup returned HTTP ${res.status}.`,
+          status: 'verification_failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `Maya status lookup failed (HTTP ${res.status}).`,
         };
       }
-      const raw = String(json.status || '').toUpperCase();
-      const status =
-        raw === 'PAYMENT_SUCCESS'
-          ? 'paid'
-          : raw === 'PAYMENT_FAILED' || raw === 'PAYMENT_EXPIRED'
-            ? 'failed'
-            : raw === 'REFUNDED'
-              ? 'refunded'
-              : 'pending';
       return {
-        provider: this.id,
+        supported: true,
+        verified: true,
+        provider: 'maya',
         providerTransactionId,
-        status,
-        liveVerified: false,
-        message: `Maya sandbox payment status: ${raw || 'UNKNOWN'}`,
+        status: normalizeProviderStatus(res.body.status),
+        rawStatus: res.body.status,
+        httpStatus: res.status,
+        message: `Verified Maya payment status: ${res.body.status}.`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: 'Maya sandbox status check unreachable.',
-      };
-    }
-  }
-
-  async initiateRefund(input: {
-    providerTransactionId: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-  }): Promise<RefundPaymentResult> {
-    const { secretKey } = this.getCredentials();
-    if (!secretKey) {
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: 'MAYA_SECRET_KEY_SANDBOX not configured for refund execution.',
-      };
-    }
-    try {
-      const res = await fetch(
-        `https://pg-sandbox.paymaya.com/payments/v1/payments/${encodeURIComponent(input.providerTransactionId)}/refunds`,
+    },
+    async initiateRefund(
+      providerTransactionIdOrReq: string | PaymentRefundRequest,
+      amountMinor?: number,
+      reason?: string
+    ): Promise<PaymentRefundResult> {
+      const req = normalizeRefundArgs(providerTransactionIdOrReq, amountMinor, reason);
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          refunded: false,
+          provider: 'maya',
+          status: 'unsupported',
+          message: 'Maya refund processing requires configured merchant credentials.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/payments/v1/payments/${encodeURIComponent(req.providerTransactionId)}/refunds`,
         {
           method: 'POST',
           headers: {
-            Authorization: `Basic ${Buffer.from(`${secretKey}:`).toString('base64')}`,
+            Authorization: `Basic ${basicAuth}`,
             'Content-Type': 'application/json',
+            'Idempotency-Key': req.idempotencyKey,
           },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           body: JSON.stringify({
             totalAmount: {
-              amount: Number((input.amountMinor / 100).toFixed(2)),
-              currency: input.currency,
+              amount: formatMajorAmount(req.amountMinor),
+              currency: req.currency,
             },
-            reason: input.reason.slice(0, 200),
+            reason: req.reason,
+            requestReferenceNumber: req.idempotencyKey,
           }),
         }
       );
-      const json: any = await res.json().catch(() => ({}));
-      if (res.ok && json?.id) {
+      const refundId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      if (!res.ok || !refundId) {
         return {
-          provider: this.id,
-          accepted: true,
-          providerRefundId: String(json.id),
-          status: 'refund_requested_sandbox',
-          message: `Maya sandbox refund initiated (${json.id}).`,
+          supported: true,
+          refunded: false,
+          provider: 'maya',
+          status: 'failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `Maya refund failed (HTTP ${res.status}).`,
         };
       }
       return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: `Maya sandbox refund returned HTTP ${res.status}.`,
+        supported: true,
+        refunded: true,
+        provider: 'maya',
+        providerRefundId: refundId,
+        status: 'succeeded',
+        httpStatus: res.status,
+        message: `Maya refund ${refundId} accepted.`,
       };
-    } catch {
-      return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: 'Maya sandbox refund endpoint unreachable.',
-      };
-    }
-  }
+    },
+  };
 }
 
-/**
- * Honest Card Acquiring Adapter for Visa / Mastercard credit & debit cards.
- * Routes through a real configured acquirer (Xendit or Maya) when configured,
- * otherwise remains honestly `deferred_merchant_onboarding` (never invents fake gateways).
- */
-class RoutedCardAcquirerAdapter implements PaymentProviderAdapter {
-  readonly id: PaymentProviderId;
-  private readonly displayName: string;
-  private readonly description: string;
-  private readonly xendit: XenditPaymentAdapter;
-  private readonly maya: MayaPaymentAdapter;
+function createPayMongoAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['PAYMONGO_WEBHOOK_SECRET_LIVE', 'PAYMONGO_WEBHOOK_SECRET_TEST'],
+    'paymongo-signature',
+    'hmac_sha256'
+  );
+  const baseUrl = (process.env.PAYMONGO_API_BASE_URL || 'https://api.paymongo.com/v1').replace(/\/+$/, '');
 
-  constructor(
-    id: 'credit_card' | 'debit_card',
-    displayName: string,
-    description: string,
-    xendit: XenditPaymentAdapter,
-    maya: MayaPaymentAdapter
-  ) {
-    this.id = id;
-    this.displayName = displayName;
-    this.description = description;
-    this.xendit = xendit;
-    this.maya = maya;
-  }
+  const resolveAuth = () =>
+    resolveModeAndCredentials({
+      liveKeyEnvVar: 'PAYMONGO_SECRET_KEY_LIVE',
+      testKeyEnvVar: 'PAYMONGO_SECRET_KEY_TEST',
+      liveWebhookEnvVar: 'PAYMONGO_WEBHOOK_SECRET_LIVE',
+      testWebhookEnvVar: 'PAYMONGO_WEBHOOK_SECRET_TEST',
+    });
 
-  private resolveAcquirer(): PaymentProviderAdapter | null {
-    if (this.xendit.getConfig().integrationStatus === 'sandbox_ready') {
-      return this.xendit;
-    }
-    if (this.maya.getConfig().integrationStatus === 'sandbox_ready') {
-      return this.maya;
-    }
-    return null;
-  }
-
-  getConfig(): PaymentProviderConfig {
-    const acquirer = this.resolveAcquirer();
-    const note = acquirer
-      ? `Hosted card checkout routed via ${acquirer.getConfig().displayName} sandbox acquirer (no card PAN stored by Ophireum). Live billing remains disabled.`
-      : 'Deferred pending PCI-DSS hosted card acquirer onboarding (configure Xendit or Maya sandbox acquirer).';
-    return {
-      id: this.id,
-      provider: this.id,
-      displayName: this.displayName,
-      supportedCurrencies: acquirer?.id === 'maya' ? ['PHP'] : ['USD', 'PHP'],
-      integrationStatus: acquirer ? 'sandbox_ready' : 'deferred_merchant_onboarding',
-      mode: acquirer ? 'sandbox' : 'disabled',
-      isEnabled: Boolean(acquirer),
-      liveEnabled: false,
-      requiresWebhookSignature: true,
-      description: this.description,
-      routedAcquirer: acquirer?.id === 'xendit' ? 'xendit' : acquirer?.id === 'maya' ? 'maya' : undefined,
-      readinessNote: note,
-      unavailableMessage: note,
-    };
-  }
-
-  async initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult> {
-    const acquirer = this.resolveAcquirer();
-    if (!acquirer) {
+  return {
+    provider: 'paymongo',
+    getConfig(): PaymentProviderConfigView {
+      const { mode, integrationStatus } = resolveAuth();
       return {
-        provider: this.id,
-        environment: 'disabled',
-        liveCharged: false,
-        status: 'pending_gateway_activation',
-        message: `${this.displayName} hosted card checkout is deferred pending merchant acquirer onboarding. Order saved as Pending Payment.`,
+        provider: 'paymongo',
+        displayName: 'PayMongo',
+        category: 'ewallet',
+        description: 'Philippine payment gateway supporting GCash, Maya, GrabPay, and cards upon merchant onboarding.',
+        supportedCurrencies: ['PHP'],
+        paymentMethods: ['GCash', 'Maya', 'GrabPay', 'Cards'],
+        mode,
+        isEnabled: mode !== 'disabled',
+        integrationStatus,
+        webhookPath: '/api/portal/webhooks/paymongo',
+        requiredEnvVars: ['PAYMONGO_SECRET_KEY_TEST', 'PAYMONGO_WEBHOOK_SECRET_TEST'],
+        lastVerifiedAt: null,
+        unavailableMessage:
+          'PayMongo is awaiting verified merchant API credentials and webhook secret configuration.',
       };
-    }
-    const delegated = await acquirer.initiatePayment(req);
-    return {
-      ...delegated,
-      provider: this.id,
-      message: `${this.displayName} (via ${acquirer.getConfig().displayName}): ${delegated.message}`,
-    };
-  }
-
-  verifyWebhook(
-    headers: Record<string, string | string[] | undefined>,
-    rawBody: string,
-    parsedBody: Record<string, unknown>
-  ): VerifiedWebhookPayload {
-    const acquirer = this.resolveAcquirer();
-    if (acquirer) {
-      const verified = acquirer.verifyWebhook(headers, rawBody, parsedBody);
-      return { ...verified, provider: this.id };
-    }
-    const envName = this.id === 'credit_card' ? 'CARD_WEBHOOK_SECRET' : 'DEBIT_CARD_WEBHOOK_SECRET';
-    return verifyHmacSha256Webhook(
-      this.id,
-      'x-ophireum-card-signature',
-      envName,
-      headers,
-      rawBody,
-      parsedBody
-    );
-  }
-
-  async verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult> {
-    const acquirer = this.resolveAcquirer();
-    if (!acquirer) {
+    },
+    async initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult> {
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          initiated: false,
+          provider: 'paymongo',
+          environment: 'disabled',
+          message: this.getConfig().unavailableMessage,
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/checkout_sessions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          data: {
+            attributes: {
+              reference_number: req.orderNumber,
+              description: `DESTRIA TECH INC Order ${req.orderNumber}`,
+              line_items: [
+                {
+                  currency: req.currency,
+                  amount: req.amountMinor,
+                  name: `Order ${req.orderNumber}`,
+                  quantity: 1,
+                },
+              ],
+              payment_method_types: ['gcash', 'paymaya', 'grab_pay', 'card'],
+              success_url: req.returnUrl,
+              cancel_url: req.cancelUrl || req.returnUrl,
+              metadata: { orderId: req.orderId, customerEmail: req.customerEmail },
+            },
+          },
+        }),
+      });
+      const txnId = typeof res.body?.data?.id === 'string' ? res.body.data.id.trim() : '';
+      const checkoutUrl =
+        typeof res.body?.data?.attributes?.checkout_url === 'string'
+          ? res.body.data.attributes.checkout_url.trim()
+          : '';
+      if (!res.ok || !txnId || !checkoutUrl) {
+        return {
+          initiated: false,
+          provider: 'paymongo',
+          environment: mode,
+          httpStatus: res.status || undefined,
+          message:
+            res.rawError ||
+            res.body?.errors?.[0]?.detail ||
+            `PayMongo checkout session creation failed (HTTP ${res.status}).`,
+        };
+      }
       return {
-        provider: this.id,
+        initiated: true,
+        provider: 'paymongo',
+        environment: mode,
+        providerTransactionId: txnId,
+        checkoutUrl,
+        httpStatus: res.status,
+        message: `PayMongo ${mode} checkout session created.`,
+      };
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          verified: false,
+          provider: 'paymongo',
+          providerTransactionId,
+          status: 'unverified_provider_disabled',
+          message: 'PayMongo status verification requires configured merchant API credentials.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/checkout_sessions/${encodeURIComponent(providerTransactionId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Basic ${basicAuth}` },
+        }
+      );
+      const attrs = res.body?.data?.attributes;
+      const rawStatus = String(attrs?.payment_intent?.attributes?.status || attrs?.status || '').trim();
+      if (!res.ok || !rawStatus) {
+        return {
+          supported: true,
+          verified: false,
+          provider: 'paymongo',
+          providerTransactionId,
+          status: 'verification_failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || `PayMongo status verification failed (HTTP ${res.status}).`,
+        };
+      }
+      return {
+        supported: true,
+        verified: true,
+        provider: 'paymongo',
         providerTransactionId,
-        status: 'unavailable',
-        liveVerified: false,
-        message: `${this.displayName} acquirer is deferred pending merchant onboarding.`,
+        status: normalizeProviderStatus(rawStatus),
+        rawStatus,
+        httpStatus: res.status,
+        message: `Verified PayMongo checkout status: ${rawStatus}.`,
       };
-    }
-    const res = await acquirer.verifyPaymentStatus(providerTransactionId);
-    return { ...res, provider: this.id };
-  }
-
-  async initiateRefund(input: {
-    providerTransactionId: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-  }): Promise<RefundPaymentResult> {
-    const acquirer = this.resolveAcquirer();
-    if (!acquirer) {
+    },
+    async initiateRefund(
+      providerTransactionIdOrReq: string | PaymentRefundRequest,
+      amountMinor?: number,
+      reason?: string
+    ): Promise<PaymentRefundResult> {
+      const req = normalizeRefundArgs(providerTransactionIdOrReq, amountMinor, reason);
+      const { mode, apiKey } = resolveAuth();
+      if (mode === 'disabled' || !apiKey) {
+        return {
+          supported: false,
+          refunded: false,
+          provider: 'paymongo',
+          status: 'unsupported',
+          message: 'PayMongo refund processing requires configured merchant credentials.',
+        };
+      }
+      const basicAuth = Buffer.from(`${apiKey}:`).toString('base64');
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/refunds`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          data: {
+            attributes: {
+              amount: req.amountMinor,
+              payment_id: req.providerTransactionId,
+              reason: 'requested_by_customer',
+              notes: req.reason,
+            },
+          },
+        }),
+      });
+      const refundId = typeof res.body?.data?.id === 'string' ? res.body.data.id.trim() : '';
+      if (!res.ok || !refundId) {
+        return {
+          supported: true,
+          refunded: false,
+          provider: 'paymongo',
+          status: 'failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body?.errors?.[0]?.detail || `PayMongo refund failed (HTTP ${res.status}).`,
+        };
+      }
       return {
-        provider: this.id,
-        accepted: false,
-        status: 'deferred_merchant_onboarding',
-        message: `${this.displayName} refund deferred pending merchant acquirer onboarding.`,
+        supported: true,
+        refunded: true,
+        provider: 'paymongo',
+        providerRefundId: refundId,
+        status: 'succeeded',
+        httpStatus: res.status,
+        message: `PayMongo refund ${refundId} created.`,
       };
-    }
-    const res = await acquirer.initiateRefund(input);
-    return { ...res, provider: this.id };
-  }
+    },
+  };
 }
 
-class DeferredMerchantAdapter implements PaymentProviderAdapter {
-  readonly id: PaymentProviderId;
-  private readonly displayName: string;
-  private readonly currencies: PortalCurrency[];
-  private readonly description: string;
-  private readonly signatureHeader: string;
-  private readonly webhookSecretEnvVar: string;
+function createHostedCardAdapter(
+  provider: 'credit_card' | 'debit_card',
+  displayName: string,
+  description: string,
+  paymentMethods: string[],
+  fetchImpl: FetchLike
+): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['CARD_GATEWAY_WEBHOOK_SECRET_LIVE', 'CARD_GATEWAY_WEBHOOK_SECRET_TEST'],
+    'x-gateway-signature',
+    'hmac_sha256'
+  );
 
-  constructor(opts: {
-    id: PaymentProviderId;
-    displayName: string;
-    currencies: PortalCurrency[];
-    description: string;
-    signatureHeader: string;
-    webhookSecretEnvVar: string;
-  }) {
-    this.id = opts.id;
-    this.displayName = opts.displayName;
-    this.currencies = opts.currencies;
-    this.description = opts.description;
-    this.signatureHeader = opts.signatureHeader;
-    this.webhookSecretEnvVar = opts.webhookSecretEnvVar;
-  }
+  const resolveAuth = () => {
+    const resolved = resolveModeAndCredentials({
+      liveKeyEnvVar: 'CARD_GATEWAY_SECRET_KEY_LIVE',
+      testKeyEnvVar: 'CARD_GATEWAY_SECRET_KEY_TEST',
+      liveWebhookEnvVar: 'CARD_GATEWAY_WEBHOOK_SECRET_LIVE',
+      testWebhookEnvVar: 'CARD_GATEWAY_WEBHOOK_SECRET_TEST',
+    });
+    const baseUrl = (process.env.CARD_GATEWAY_BASE_URL || '').trim().replace(/\/+$/, '');
+    return { ...resolved, baseUrl };
+  };
 
-  getConfig(): PaymentProviderConfig {
-    const note =
-      'Deferred pending verified merchant onboarding and live webhook credentials. Live charges are disabled.';
-    return {
-      id: this.id,
-      provider: this.id,
-      displayName: this.displayName,
-      supportedCurrencies: this.currencies,
-      integrationStatus: 'deferred_merchant_onboarding',
-      mode: 'disabled',
-      isEnabled: false,
-      liveEnabled: false,
-      requiresWebhookSignature: true,
-      description: this.description,
-      readinessNote: note,
-      unavailableMessage: note,
-    };
-  }
-
-  async initiatePayment(req: InitiatePaymentRequest): Promise<InitiatePaymentResult> {
-    return {
-      provider: this.id,
-      environment: 'disabled',
-      liveCharged: false,
-      status: 'pending_gateway_activation',
-      message: `${this.displayName} is deferred pending merchant onboarding. Order ${req.orderNumber} was saved as Pending Payment with no live charge.`,
-    };
-  }
-
-  verifyWebhook(
-    headers: Record<string, string | string[] | undefined>,
-    rawBody: string,
-    parsedBody: Record<string, unknown>
-  ): VerifiedWebhookPayload {
-    return verifyHmacSha256Webhook(
-      this.id,
-      this.signatureHeader,
-      this.webhookSecretEnvVar,
-      headers,
-      rawBody,
-      parsedBody
-    );
-  }
-
-  async verifyPaymentStatus(providerTransactionId: string): Promise<VerifyPaymentStatusResult> {
-    return {
-      provider: this.id,
-      providerTransactionId,
-      status: 'unavailable',
-      liveVerified: false,
-      message: `${this.displayName} status lookup deferred pending merchant onboarding.`,
-    };
-  }
-
-  async initiateRefund(): Promise<RefundPaymentResult> {
-    return {
-      provider: this.id,
-      accepted: false,
-      status: 'deferred_merchant_onboarding',
-      message: `${this.displayName} refund execution deferred pending merchant onboarding.`,
-    };
-  }
+  return {
+    provider,
+    getConfig(): PaymentProviderConfigView {
+      const { mode, integrationStatus } = resolveAuth();
+      return {
+        provider,
+        displayName,
+        category: 'card',
+        description,
+        supportedCurrencies: ['USD', 'PHP'],
+        paymentMethods,
+        mode,
+        isEnabled: mode !== 'disabled',
+        integrationStatus,
+        webhookPath: `/api/portal/webhooks/${provider}`,
+        requiredEnvVars: ['CARD_GATEWAY_SECRET_KEY_TEST', 'CARD_GATEWAY_WEBHOOK_SECRET_TEST', 'CARD_GATEWAY_BASE_URL'],
+        lastVerifiedAt: null,
+        unavailableMessage: `${displayName} is awaiting verified PCI-compliant acquiring gateway credentials and endpoint configuration.`,
+      };
+    },
+    async initiatePayment(req: PaymentInitiationRequest): Promise<PaymentInitiationResult> {
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey || !baseUrl) {
+        return {
+          initiated: false,
+          provider,
+          environment: 'disabled',
+          message: this.getConfig().unavailableMessage,
+        };
+      }
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/v1/checkout/sessions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          orderId: req.orderId,
+          orderNumber: req.orderNumber,
+          amountMinor: req.amountMinor,
+          currency: req.currency,
+          customerEmail: req.customerEmail,
+          cardType: provider,
+          returnUrl: req.returnUrl,
+          cancelUrl: req.cancelUrl || req.returnUrl,
+        }),
+      });
+      const txnId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      const checkoutUrl = typeof res.body.checkoutUrl === 'string' ? res.body.checkoutUrl.trim() : '';
+      if (!res.ok || !txnId || !checkoutUrl) {
+        return {
+          initiated: false,
+          provider,
+          environment: mode,
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `${displayName} checkout creation failed (HTTP ${res.status}).`,
+        };
+      }
+      return {
+        initiated: true,
+        provider,
+        environment: mode,
+        providerTransactionId: txnId,
+        checkoutUrl,
+        httpStatus: res.status,
+        message: `${displayName} ${mode} hosted checkout session created.`,
+      };
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey || !baseUrl) {
+        return {
+          supported: false,
+          verified: false,
+          provider,
+          providerTransactionId,
+          status: 'unverified_provider_disabled',
+          message: `${displayName} status verification requires configured acquiring gateway credentials.`,
+        };
+      }
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/v1/payments/${encodeURIComponent(providerTransactionId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` },
+        }
+      );
+      if (!res.ok || typeof res.body.status !== 'string') {
+        return {
+          supported: true,
+          verified: false,
+          provider,
+          providerTransactionId,
+          status: 'verification_failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `${displayName} status verification failed (HTTP ${res.status}).`,
+        };
+      }
+      return {
+        supported: true,
+        verified: true,
+        provider,
+        providerTransactionId,
+        status: normalizeProviderStatus(res.body.status),
+        rawStatus: res.body.status,
+        amountMinor: typeof res.body.amountMinor === 'number' ? res.body.amountMinor : undefined,
+        currency: res.body.currency === 'PHP' || res.body.currency === 'USD' ? res.body.currency : undefined,
+        httpStatus: res.status,
+        message: `Verified ${displayName} transaction status: ${res.body.status}.`,
+      };
+    },
+    async initiateRefund(
+      providerTransactionIdOrReq: string | PaymentRefundRequest,
+      amountMinor?: number,
+      reason?: string
+    ): Promise<PaymentRefundResult> {
+      const req = normalizeRefundArgs(providerTransactionIdOrReq, amountMinor, reason);
+      const { mode, apiKey, baseUrl } = resolveAuth();
+      if (mode === 'disabled' || !apiKey || !baseUrl) {
+        return {
+          supported: false,
+          refunded: false,
+          provider,
+          status: 'unsupported',
+          message: `${displayName} refund processing requires configured acquiring gateway credentials.`,
+        };
+      }
+      const res = await fetchWithTimeout(fetchImpl, `${baseUrl}/v1/refunds`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': req.idempotencyKey,
+        },
+        body: JSON.stringify({
+          transactionId: req.providerTransactionId,
+          amountMinor: req.amountMinor,
+          currency: req.currency,
+          reason: req.reason,
+        }),
+      });
+      const refundId = typeof res.body.id === 'string' ? res.body.id.trim() : '';
+      if (!res.ok || !refundId) {
+        return {
+          supported: true,
+          refunded: false,
+          provider,
+          status: 'failed',
+          httpStatus: res.status || undefined,
+          message: res.rawError || res.body.message || `${displayName} refund failed (HTTP ${res.status}).`,
+        };
+      }
+      return {
+        supported: true,
+        refunded: true,
+        provider,
+        providerRefundId: refundId,
+        status: 'succeeded',
+        httpStatus: res.status,
+        message: `${displayName} refund ${refundId} created.`,
+      };
+    },
+  };
 }
 
-export class PaymentAdapterRegistry {
+function createDeferredGoTymeAdapter(): PaymentProviderAdapter {
+  const verifyWebhook = buildWebhookVerifier(
+    ['GOTYME_WEBHOOK_SECRET_TEST'],
+    'x-gotyme-signature',
+    'hmac_sha256'
+  );
+  return {
+    provider: 'gotyme',
+    getConfig(): PaymentProviderConfigView {
+      return {
+        provider: 'gotyme',
+        displayName: 'GoTyme Bank',
+        category: 'bank',
+        description:
+          'Direct GoTyme integration slot reserved pending direct merchant partnership and official bank API credentials.',
+        supportedCurrencies: ['PHP'],
+        paymentMethods: ['GoTyme Direct'],
+        mode: 'disabled',
+        isEnabled: false,
+        integrationStatus: 'deferred_merchant_onboarding',
+        webhookPath: '/api/portal/webhooks/gotyme',
+        requiredEnvVars: ['GOTYME_API_SECRET_TEST', 'GOTYME_WEBHOOK_SECRET_TEST'],
+        lastVerifiedAt: null,
+        unavailableMessage:
+          'GoTyme Bank is reserved for direct merchant onboarding and is disabled until official merchant API credentials are onboarded.',
+      };
+    },
+    async initiatePayment(): Promise<PaymentInitiationResult> {
+      return {
+        initiated: false,
+        provider: 'gotyme',
+        environment: 'disabled',
+        message: this.getConfig().unavailableMessage,
+      };
+    },
+    verifyWebhook,
+    async verifyPaymentStatus(providerTransactionId: string): Promise<PaymentStatusVerificationResult> {
+      return {
+        supported: false,
+        verified: false,
+        provider: 'gotyme',
+        providerTransactionId,
+        status: 'unverified_provider_disabled',
+        message: this.getConfig().unavailableMessage,
+      };
+    },
+    async initiateRefund(): Promise<PaymentRefundResult> {
+      return {
+        supported: false,
+        refunded: false,
+        provider: 'gotyme',
+        status: 'unsupported',
+        message: this.getConfig().unavailableMessage,
+      };
+    },
+  };
+}
+
+export class PaymentGatewayRegistry {
   private readonly adapters: Map<PaymentProviderId, PaymentProviderAdapter>;
 
-  constructor() {
-    const xendit = new XenditPaymentAdapter();
-    const paypal = new PayPalPaymentAdapter();
-    const maya = new MayaPaymentAdapter();
-
+  constructor(fetchImplOrOptions: FetchLike | { fetchImpl?: FetchLike } = fetch) {
+    const fetchImpl: FetchLike =
+      typeof fetchImplOrOptions === 'function'
+        ? fetchImplOrOptions
+        : fetchImplOrOptions?.fetchImpl || fetch;
     const list: PaymentProviderAdapter[] = [
-      xendit,
-      paypal,
-      maya,
-      new RoutedCardAcquirerAdapter(
+      createXenditAdapter(fetchImpl),
+      createPayPalAdapter(fetchImpl),
+      createHostedCardAdapter(
         'credit_card',
-        'Credit Card (Visa / Mastercard)',
-        'Hosted PCI-compliant credit card checkout via configured Xendit or Maya acquirer.',
-        xendit,
-        maya
+        'Credit Card (Hosted Checkout)',
+        'PCI-compliant tokenized Visa, Mastercard, and JCB checkout routed through an approved acquiring gateway.',
+        ['Visa', 'Mastercard', 'JCB'],
+        fetchImpl
       ),
-      new RoutedCardAcquirerAdapter(
+      createHostedCardAdapter(
         'debit_card',
-        'Debit Card',
-        'Hosted debit card checkout via configured Xendit or Maya acquirer.',
-        xendit,
-        maya
+        'Debit Card (Hosted Checkout)',
+        '3DS-authenticated debit card checkout via PCI-compliant hosted fields (zero card storage on Destria Tech Inc servers).',
+        ['Visa Debit', 'Mastercard Debit'],
+        fetchImpl
       ),
-      new DeferredMerchantAdapter({
-        id: 'paymongo',
-        displayName: 'PayMongo',
-        currencies: ['PHP'],
-        description: 'Philippine cards, GCash, GrabPay, and direct online banking via PayMongo.',
-        signatureHeader: 'paymongo-signature',
-        webhookSecretEnvVar: 'PAYMONGO_WEBHOOK_SECRET',
-      }),
-      new DeferredMerchantAdapter({
-        id: 'gotyme',
-        displayName: 'GoTyme Bank',
-        currencies: ['PHP'],
-        description: 'GoTyme Bank transfer and Visa debit checkout.',
-        signatureHeader: 'x-ophireum-gotyme-signature',
-        webhookSecretEnvVar: 'GOTYME_WEBHOOK_SECRET',
-      }),
+      createMayaAdapter(fetchImpl),
+      createPayMongoAdapter(fetchImpl),
+      createDeferredGoTymeAdapter(),
     ];
 
-    this.adapters = new Map(list.map((a) => [a.id, a]));
+    this.adapters = new Map(list.map((a) => [a.provider, a]));
   }
 
-  getAdapter(id: PaymentProviderId): PaymentProviderAdapter | undefined {
-    return this.adapters.get(id);
-  }
-
-  listConfigs(): PaymentProviderConfig[] {
+  public listConfigs(): PaymentProviderConfigView[] {
     return Array.from(this.adapters.values()).map((a) => a.getConfig());
   }
-}
 
-export { PaymentAdapterRegistry as PaymentGatewayRegistry };
+  public getAdapter(provider: PaymentProviderId): PaymentProviderAdapter | undefined {
+    return this.adapters.get(provider);
+  }
+}

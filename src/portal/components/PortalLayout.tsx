@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import {
   LayoutDashboard,
   Briefcase,
-  Store,
+  Layers,
   ShoppingBag,
   FolderKanban,
   MessageSquare,
@@ -18,24 +18,22 @@ import {
   Settings,
   LogOut,
   Search,
-  ShoppingCart,
+  ClipboardCheck,
   Menu,
   X,
   ArrowLeft,
   ChevronDown,
-  Building2,
-  Tag,
-  Download,
-  Calendar,
-  Bot,
-  Lock,
-  FlaskConical,
+  Phone,
+  Mail,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { BrandLogo } from '../../components/BrandLogo';
+import { corporateIdentity } from '../../data/companyConfig';
+import { ROUTES, buildStoreSearchRoute } from '../../config/routes';
 import { usePortalAuth } from '../PortalAuthContext';
 import { usePortalRouter } from '../PortalRouter';
 
-export const OphireumBrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = ({ size = 'md' }) => (
+export const DestriaBrandMark: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = ({ size = 'md' }) => (
   <BrandLogo variant="emblem" size={size} ring="gold" eager decorative />
 );
 
@@ -52,7 +50,7 @@ export const PortalLayout: React.FC<{
   subtitle?: string;
   children: React.ReactNode;
 }> = ({ title, subtitle, children }) => {
-  const { user, profile, wallet, unreadNotifications, cartItemCount, logout } = usePortalAuth();
+  const { user, profile, wallet, unreadNotifications, logout } = usePortalAuth();
   const { path, navigate, exitToPublicSite } = usePortalRouter();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
@@ -62,51 +60,46 @@ export const PortalLayout: React.FC<{
 
   const navGroups: Array<{ heading: string; items: SidebarItem[] }> = [
     {
-      heading: 'Workspace',
+      heading: 'Enterprise Workspace',
       items: [
-        { label: 'Dashboard', path: '/portal/dashboard', icon: LayoutDashboard },
-        { label: 'My Services', path: '/portal/services', icon: Briefcase },
-        { label: 'Service Store', path: '/portal/store', icon: Store, matchPrefixes: ['/portal/store'] },
-        { label: 'Offers & Promotions', path: '/portal/offers', icon: Tag },
-        { label: 'My Orders', path: '/portal/orders', icon: ShoppingBag, matchPrefixes: ['/portal/orders'] },
+        { label: 'Overview', path: ROUTES.PORTAL.DASHBOARD, icon: LayoutDashboard },
+        { label: 'Solutions Directory', path: ROUTES.PORTAL.STORE, icon: Layers, matchPrefixes: [ROUTES.PORTAL.STORE] },
+        { label: 'Inquiries & Proposals', path: ROUTES.PORTAL.CART, icon: ClipboardCheck, matchPrefixes: [ROUTES.PORTAL.CHECKOUT, ROUTES.PORTAL.PROPOSALS] },
+        { label: 'AI Discovery & Masterplans', path: ROUTES.PORTAL.INQUIRIES, icon: FileText },
+        { label: 'My Engagements', path: ROUTES.PORTAL.SERVICES, icon: Briefcase },
       ],
     },
     {
-      heading: 'Production',
+      heading: 'Delivery & Collaboration',
       items: [
-        { label: 'My Projects', path: '/portal/projects', icon: FolderKanban, matchPrefixes: ['/portal/projects'] },
-        { label: 'Project Discussions', path: '/portal/messages', icon: MessageSquare },
-        { label: 'My Files & Deliverables', path: '/portal/files', icon: FolderOpen },
-        { label: 'Digital Downloads', path: '/portal/downloads', icon: Download },
-        { label: 'Consultations', path: '/portal/consultations', icon: Calendar },
-        { label: 'AI Consultant', path: '/portal/consultant', icon: Bot },
-        { label: 'AI Innovation & Academy', path: '/portal/innovation', icon: FlaskConical },
+        { label: 'Project Workspaces', path: ROUTES.PORTAL.PROJECTS, icon: FolderKanban, matchPrefixes: [ROUTES.PORTAL.PROJECTS] },
+        { label: 'Corporate Communications', path: ROUTES.PORTAL.MESSAGES, icon: MessageSquare },
+        { label: 'Deliverables & Files', path: ROUTES.PORTAL.FILES, icon: FolderOpen, matchPrefixes: [ROUTES.PORTAL.DELIVERABLES, ROUTES.PORTAL.DOCUMENTS] },
       ],
     },
     {
-      heading: 'Billing & Credits',
+      heading: 'Authorized Financials',
       items: [
-        { label: 'Credits & Usage', path: '/portal/credits', icon: Coins },
-        { label: 'Subscriptions', path: '/portal/subscriptions', icon: RefreshCw },
-        { label: 'Invoices & Receipts', path: '/portal/invoices', icon: FileText },
-        { label: 'Payment History', path: '/portal/payments', icon: CreditCard },
+        { label: 'Authorized Orders', path: ROUTES.PORTAL.ORDERS, icon: ShoppingBag, matchPrefixes: [ROUTES.PORTAL.ORDERS] },
+        { label: 'Authorized Invoices', path: ROUTES.PORTAL.INVOICES, icon: FileText },
+        { label: 'Payment History', path: ROUTES.PORTAL.PAYMENTS, icon: CreditCard },
+        { label: 'Authorized Credits', path: ROUTES.PORTAL.CREDITS, icon: Coins },
+        { label: 'Authorized Subscriptions', path: ROUTES.PORTAL.SUBSCRIPTIONS, icon: RefreshCw },
       ],
     },
     {
       heading: 'Support & Account',
       items: [
-        { label: 'Support Center', path: '/portal/support', icon: LifeBuoy },
+        { label: 'Support Center', path: ROUTES.PORTAL.SUPPORT, icon: LifeBuoy },
         {
           label: 'Notifications',
-          path: '/portal/notifications',
+          path: ROUTES.PORTAL.NOTIFICATIONS,
           icon: Bell,
           badge: unreadNotifications > 0 ? unreadNotifications : undefined,
         },
-        { label: 'Profile & Account', path: '/portal/profile', icon: UserRound },
-        { label: 'Organization', path: '/portal/organization', icon: Building2 },
-        { label: 'Privacy & MFA', path: '/portal/privacy', icon: Lock },
-        { label: 'Security Settings', path: '/portal/security', icon: ShieldCheck },
-        { label: 'Preferences', path: '/portal/settings', icon: Settings },
+        { label: 'Profile & Account', path: ROUTES.PORTAL.PROFILE, icon: UserRound },
+        { label: 'Security Settings', path: ROUTES.PORTAL.SECURITY, icon: ShieldCheck },
+        { label: 'Preferences', path: ROUTES.PORTAL.SETTINGS, icon: Settings },
       ],
     },
   ];
@@ -114,7 +107,7 @@ export const PortalLayout: React.FC<{
   const isActivePath = (item: SidebarItem) => {
     if (path === item.path) return true;
     if (item.matchPrefixes) {
-      return item.matchPrefixes.some((prefix) => path.startsWith(`${prefix}/`));
+      return item.matchPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
     }
     return false;
   };
@@ -123,7 +116,7 @@ export const PortalLayout: React.FC<{
     e.preventDefault();
     const q = searchQuery.trim();
     if (!q) return;
-    navigate(`/portal/store?q=${encodeURIComponent(q)}`);
+    navigate(buildStoreSearchRoute(q));
     setMobileNavOpen(false);
   };
 
@@ -131,30 +124,28 @@ export const PortalLayout: React.FC<{
     setProfileMenuOpen(false);
     setMobileNavOpen(false);
     await logout();
-    navigate('/portal/login', { replace: true });
+    navigate(ROUTES.PORTAL.LOGIN, { replace: true });
   };
 
   const renderSidebarContent = () => (
-    <div className="flex flex-col h-full bg-[#0F1D36] text-[#E8E4DA]">
+    <div className="flex flex-col h-full bg-[#0B1F3B] text-[#F3F4F6]">
       {/* Brand Lockup */}
       <div className="px-5 py-5 border-b border-white/10 flex items-center justify-between gap-3">
-        <button
-          onClick={() => {
-            navigate('/portal/dashboard');
-            setMobileNavOpen(false);
-          }}
-          className="flex items-center gap-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8923A] rounded-lg"
+        <Link
+          to={ROUTES.PORTAL.DASHBOARD}
+          onClick={() => setMobileNavOpen(false)}
+          className="flex items-center gap-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37] rounded-lg"
         >
           <BrandLogo
             variant="horizontal"
             theme="portal-dark"
             size="md"
             ring="gold"
-            title="Ophireum Multimedia"
-            subtitle="Client Portal"
+            title={corporateIdentity.legalName}
+            subtitle={`${corporateIdentity.networkName} · Portal`}
             eager
           />
-        </button>
+        </Link>
         <button
           onClick={() => setMobileNavOpen(false)}
           className="lg:hidden p-1.5 rounded-md text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
@@ -176,32 +167,30 @@ export const PortalLayout: React.FC<{
                 const Icon = item.icon;
                 const active = isActivePath(item);
                 return (
-                  <button
+                  <Link
                     key={item.path}
-                    onClick={() => {
-                      navigate(item.path);
-                      setMobileNavOpen(false);
-                    }}
+                    to={item.path}
+                    onClick={() => setMobileNavOpen(false)}
                     className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-[13.5px] transition-colors cursor-pointer text-left ${
                       active
-                        ? 'bg-[#172B4D] text-white font-semibold'
+                        ? 'bg-[#112A4E] text-white font-semibold border-l-2 border-[#00C2C7]'
                         : 'text-slate-300 hover:bg-white/5 hover:text-white font-normal'
                     }`}
                   >
                     <span className="flex items-center gap-2.5 min-w-0">
                       <Icon
                         className={`w-4 h-4 shrink-0 ${
-                          active ? 'text-[#D9B664]' : 'text-slate-400'
+                          active ? 'text-[#00C2C7]' : 'text-slate-400'
                         }`}
                       />
                       <span className="truncate">{item.label}</span>
                     </span>
                     {item.badge !== undefined && (
-                      <span className="font-mono text-[11px] tabular-nums text-[#D9B664] font-semibold">
+                      <span className="font-mono text-[11px] tabular-nums text-[#D4AF37] font-semibold">
                         {item.badge}
                       </span>
                     )}
-                  </button>
+                  </Link>
                 );
               })}
             </div>
@@ -209,28 +198,48 @@ export const PortalLayout: React.FC<{
         ))}
       </nav>
 
-      {/* Bottom Actions */}
-      <div className="p-3 border-t border-white/10 space-y-1">
-        <button
-          onClick={exitToPublicSite}
-          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] text-slate-300 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
-        >
-          <ArrowLeft className="w-4 h-4 text-slate-400 shrink-0" />
-          <span>Back to Public Website</span>
-        </button>
-        <button
-          onClick={handleSignOut}
-          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] text-rose-200 hover:text-white hover:bg-rose-500/20 transition-colors cursor-pointer"
-        >
-          <LogOut className="w-4 h-4 shrink-0" />
-          <span>Logout</span>
-        </button>
+      {/* Corporate Contact & Bottom Actions */}
+      <div className="p-3 border-t border-white/10 space-y-2">
+        <div className="px-3 py-2 rounded-lg bg-white/5 text-[11px] text-slate-300 space-y-1">
+          <div className="font-semibold text-white">Corporate Inquiry Desk</div>
+          <a
+            href={corporateIdentity.contact.telephone.href}
+            className="flex items-center gap-1.5 text-[#00C2C7] hover:underline"
+          >
+            <Phone className="w-3 h-3 shrink-0" />
+            <span>{corporateIdentity.contact.telephone.display}</span>
+          </a>
+          <a
+            href={`mailto:${corporateIdentity.contact.email}`}
+            className="flex items-center gap-1.5 text-slate-300 hover:text-white truncate"
+          >
+            <Mail className="w-3 h-3 shrink-0" />
+            <span className="truncate">{corporateIdentity.contact.email}</span>
+          </a>
+        </div>
+        <div className="space-y-1">
+          <Link
+            to={ROUTES.HOME}
+            onClick={() => setMobileNavOpen(false)}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] text-slate-300 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4 text-slate-400 shrink-0" />
+            <span>Back to Public Website</span>
+          </Link>
+          <button
+            onClick={handleSignOut}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] text-rose-200 hover:text-white hover:bg-rose-500/20 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>Logout</span>
+          </button>
+        </div>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-[#FAF8F4] text-[#0F1D36] flex">
+    <div className="min-h-screen bg-[#FAF8F4] text-[#0F1D36] flex overflow-x-clip">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block w-[264px] shrink-0 sticky top-0 h-screen border-r border-[#0F1D36]">
         {renderSidebarContent()}
@@ -257,20 +266,20 @@ export const PortalLayout: React.FC<{
             <span>
               Your email address <strong className="font-semibold">{user.email}</strong> is awaiting verification.
             </span>
-            <button
-              onClick={() => navigate('/portal/verify-email')}
+            <Link
+              to={ROUTES.PORTAL.VERIFY_EMAIL}
               className="font-semibold text-[#0F4C3A] underline underline-offset-2 hover:text-[#0B3B2D] cursor-pointer whitespace-nowrap"
             >
               Verify Email Now
-            </button>
+            </Link>
           </div>
         )}
 
         {/* Top Header */}
         <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-[#E6E2D8]">
-          <div className="px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
             {/* Left: Mobile trigger + Welcome */}
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 onClick={() => setMobileNavOpen(true)}
                 className="lg:hidden p-2 rounded-lg border border-[#E6E2D8] text-[#0F1D36] hover:bg-[#FAF8F4] cursor-pointer"
@@ -278,13 +287,13 @@ export const PortalLayout: React.FC<{
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <button
-                onClick={() => navigate('/portal/dashboard')}
-                className="lg:hidden shrink-0 cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8923A]"
-                aria-label="Ophireum Multimedia Client Portal Dashboard"
+              <Link
+                to={ROUTES.PORTAL.DASHBOARD}
+                className="lg:hidden shrink-0 cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37]"
+                aria-label="DESTRIA TECH INC Client Portal Dashboard"
               >
                 <BrandLogo variant="emblem" size="sm" ring="gold" eager decorative />
-              </button>
+              </Link>
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-[#0F1D36] truncate">
                   Welcome, {firstName}
@@ -303,49 +312,45 @@ export const PortalLayout: React.FC<{
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search services, packages, or categories..."
+                  placeholder="Search technology solutions or frameworks..."
                   className="w-full pl-9 pr-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E2D8] rounded-lg text-[#0F1D36] placeholder:text-[#64748B] focus:outline-none focus:border-[#0F4C3A] focus:bg-white transition-colors"
                 />
               </div>
             </form>
 
-            {/* Right: Credits, Store CTA, Cart, Notifications, Profile */}
+            {/* Right: Authorized Credits, Solutions CTA, Proposals, Notifications, Profile */}
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-              <button
-                onClick={() => navigate('/portal/credits')}
+              <Link
+                to={ROUTES.PORTAL.CREDITS}
                 className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E6E2D8] bg-[#FAF8F4] hover:border-[#B8923A] transition-colors cursor-pointer whitespace-nowrap"
-                title="Available service credits"
+                title="Authorized service credits"
               >
                 <Coins className="w-3.5 h-3.5 text-[#B8923A]" />
                 <span className="font-mono text-xs font-semibold tabular-nums text-[#0F1D36]">
                   {(wallet?.availableCredits ?? 0).toLocaleString()}
                 </span>
                 <span className="text-xs text-[#64748B]">credits</span>
-              </button>
+              </Link>
 
-              <button
-                onClick={() => navigate('/portal/store')}
+              <Link
+                to={ROUTES.PORTAL.STORE}
                 className="hidden xl:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Store className="w-3.5 h-3.5" />
-                <span>Service Store</span>
-              </button>
+                <Layers className="w-3.5 h-3.5" />
+                <span>Solutions Directory</span>
+              </Link>
 
-              <button
-                onClick={() => navigate('/portal/cart')}
+              <Link
+                to={ROUTES.PORTAL.CART}
                 className="relative p-2 rounded-lg border border-[#E6E2D8] text-[#0F1D36] hover:bg-[#FAF8F4] transition-colors cursor-pointer"
-                aria-label="Shopping cart"
+                aria-label="Inquiries and formal proposals"
+                title="Inquiries & Formal Proposals"
               >
-                <ShoppingCart className="w-4 h-4" />
-                {cartItemCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#0F4C3A] text-white font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
-                    {cartItemCount}
-                  </span>
-                )}
-              </button>
+                <ClipboardCheck className="w-4 h-4" />
+              </Link>
 
-              <button
-                onClick={() => navigate('/portal/notifications')}
+              <Link
+                to={ROUTES.PORTAL.NOTIFICATIONS}
                 className="relative p-2 rounded-lg border border-[#E6E2D8] text-[#0F1D36] hover:bg-[#FAF8F4] transition-colors cursor-pointer"
                 aria-label="Notifications"
               >
@@ -355,7 +360,7 @@ export const PortalLayout: React.FC<{
                     {unreadNotifications}
                   </span>
                 )}
-              </button>
+              </Link>
 
               <div className="relative">
                 <button
@@ -376,33 +381,27 @@ export const PortalLayout: React.FC<{
                         <p className="font-semibold text-[#0F1D36] truncate">{profile?.fullName || firstName}</p>
                         <p className="text-xs text-[#64748B] truncate">{user?.email}</p>
                       </div>
-                      <button
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          navigate('/portal/profile');
-                        }}
-                        className="w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
+                      <Link
+                        to={ROUTES.PORTAL.PROFILE}
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
                       >
-                        Profile & Billing
-                      </button>
-                      <button
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          navigate('/portal/security');
-                        }}
-                        className="w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
+                        Profile &amp; Billing
+                      </Link>
+                      <Link
+                        to={ROUTES.PORTAL.SECURITY}
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
                       >
                         Security Settings
-                      </button>
-                      <button
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          navigate('/portal/settings');
-                        }}
-                        className="w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
+                      </Link>
+                      <Link
+                        to={ROUTES.PORTAL.SETTINGS}
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block w-full text-left px-3.5 py-2 text-[#334155] hover:bg-[#FAF8F4] cursor-pointer"
                       >
                         Preferences
-                      </button>
+                      </Link>
                       <div className="my-1 border-t border-[#E6E2D8]" />
                       <button
                         onClick={handleSignOut}

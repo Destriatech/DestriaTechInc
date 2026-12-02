@@ -6,6 +6,32 @@
   :root {
     --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'Space Mono', monospace;
+    /* Official DESTRIA TECH INC Brand Palette */
+    --destria-graphite: #111827;
+    --destria-cyan: #00C2C7;
+    --destria-silver-bg: #F3F4F6;
+    --destria-gold: #D4AF37;
+    --destria-navy: #0B1F3B;
+    --destria-tech-blue: #0EA5E9;
+    --destria-emerald-teal: #10B981;
+    --destria-white: #FFFFFF;
+    /* Unified Enterprise Brand Token Aliases */
+    --brand-primary: var(--destria-navy);
+    --brand-secondary: var(--destria-graphite);
+    --brand-accent: var(--destria-cyan);
+    --brand-gold: var(--destria-gold);
+    --brand-surface: var(--destria-silver-bg);
+    --brand-text: #F8FAFC;
+    --brand-border: rgba(0, 194, 199, 0.25);
+    /* Coordinated floating UI layer contract */
+    --destria-z-sticky-bar: 35;
+    --destria-z-floating-widget: 40;
+    --destria-z-header: 50;
+    --destria-z-modal: 60;
+  }
+
+  html, body {
+    overflow-x: clip;
   }
 
   body {
@@ -17,7 +43,7 @@
   }
 }
 
-/* Custom metallic, circuit & glow styling for Ophireum Network corporate visual identity */
+/* Custom metallic, circuit & glow styling aligned with DESTRIA TECH INC Brand Identity Board */
 .glow-cyan {
   box-shadow: 0 0 25px -5px rgba(0, 194, 199, 0.35);
 }
@@ -38,15 +64,15 @@
 }
 
 .metallic-border {
-  border-image: linear-gradient(135deg, rgba(212, 175, 55, 0.4), rgba(0, 194, 199, 0.5), rgba(192, 199, 209, 0.3)) 1;
+  border-image: linear-gradient(135deg, rgba(212, 175, 55, 0.4), rgba(0, 194, 199, 0.5), rgba(14, 165, 233, 0.35)) 1;
 }
 
 .metallic-badge {
-  background: linear-gradient(135deg, rgba(17, 24, 39, 0.9) 0%, rgba(11, 18, 32, 0.95) 100%);
+  background: linear-gradient(135deg, rgba(17, 24, 39, 0.92) 0%, rgba(11, 31, 59, 0.95) 100%);
   border: 1px solid rgba(0, 194, 199, 0.25);
 }
 
-@keyframes ophireum-pulse-opacity {
+@keyframes destria-pulse-opacity {
   0%, 100% {
     opacity: 0.72;
     transform: scale(1);
@@ -57,7 +83,7 @@
   }
 }
 
-@keyframes ophireum-float-layer {
+@keyframes destria-float-layer {
   0%, 100% {
     transform: translateY(0);
   }
@@ -66,80 +92,56 @@
   }
 }
 
-.ophireum-tech-ambient .tech-core {
+.destria-tech-ambient .tech-core {
   transform-box: fill-box;
   transform-origin: center;
-  animation: ophireum-pulse-opacity 3.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: destria-pulse-opacity 3.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
-.ophireum-tech-ambient .tech-layer {
-  animation: ophireum-float-layer 4s ease-in-out infinite;
+.destria-tech-ambient .tech-layer {
+  animation: destria-float-layer 4s ease-in-out infinite;
 }
 
-.group:hover .ophireum-tech-interactive .tech-core,
-.group:focus-within .ophireum-tech-interactive .tech-core {
+.group:hover .destria-tech-interactive .tech-core,
+.group:focus-within .destria-tech-interactive .tech-core {
   transform-box: fill-box;
   transform-origin: center;
-  animation: ophireum-pulse-opacity 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: destria-pulse-opacity 1.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
-.group:hover .ophireum-tech-interactive .tech-layer,
-.group:focus-within .ophireum-tech-interactive .tech-layer {
+.group:hover .destria-tech-interactive .tech-layer,
+.group:focus-within .destria-tech-interactive .tech-layer {
   transform: translateY(-1.5px);
   transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Sticky header scroll-offset so anchor navigation never obscures section headings */
-#hero,
-#about,
-#services,
-#portfolio,
-#architecture,
-#contact {
-  scroll-margin-top: 96px;
-}
-
-@media (min-width: 1024px) {
-  #about,
-  #services,
-  #portfolio,
-  #architecture,
-  #contact {
-    scroll-margin-top: 152px;
-  }
-}
-
-@media (min-width: 1680px) {
-  #about,
-  #services,
-  #portfolio,
-  #architecture,
-  #contact {
-    scroll-margin-top: 112px;
-  }
-}
-
-@keyframes ophireum-dropdown-enter {
-  from {
+@keyframes destria-tech-sweep {
+  0% {
+    transform: translateX(-100%);
     opacity: 0;
-    transform: translateY(-4px);
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+  20% {
+    opacity: 0.9;
+  }
+  80% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateX(300%);
+    opacity: 0;
   }
 }
 
-.nav-dropdown-enter {
-  animation: ophireum-dropdown-enter 160ms cubic-bezier(0.16, 1, 0.3, 1);
+.destria-tech-divider-sweep {
+  animation: destria-tech-sweep 7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ophireum-tech-ambient .tech-core,
-  .ophireum-tech-ambient .tech-layer,
-  .group:hover .ophireum-tech-interactive .tech-core,
-  .group:focus-within .ophireum-tech-interactive .tech-core,
-  .nav-dropdown-enter,
+  .destria-tech-ambient .tech-core,
+  .destria-tech-ambient .tech-layer,
+  .destria-tech-divider-sweep,
+  .group:hover .destria-tech-interactive .tech-core,
+  .group:focus-within .destria-tech-interactive .tech-core,
   .animate-pulse,
   .animate-ping,
   .animate-bounce {

@@ -397,7 +397,7 @@ test('4-8. Solution request lifecycle: valid submission, restart persistence, id
   const srv1 = await startTestServer({ db, emailTransport: transport });
 
   const idempKey = crypto.randomUUID();
-  let createdReference: string;
+  let createdReference = '';
 
   try {
     // 7. Invalid serviceId returns 400
@@ -445,10 +445,20 @@ test('4-8. Solution request lifecycle: valid submission, restart persistence, id
     assert.equal(createdJson.success, true);
     assert.match(createdJson.referenceId, /^OPM-SOL-\d{4}-/);
     assert.equal(createdJson.deduplicated, false);
-    // Server computes authoritative sum: essential-digital-presence ($897) + ai-concierge-elite ($447 + $147/mo) = $1,344 + $147/mo
-    assert.equal(createdJson.inquiry.estimatedOneTimeStartingUsd, 1344);
-    assert.equal(createdJson.inquiry.estimatedMonthlyStartingUsd, 147);
-    assert.equal(createdJson.emailDelivery.overallStatus, 'sent');
+    // Server enforces zero-public-pricing policy: tampered amounts are discarded and commercial scope is subject to formal assessment
+    assert.equal(createdJson.inquiry.estimatedOneTimeStartingUsd, 0);
+    assert.equal(createdJson.inquiry.estimatedMonthlyStartingUsd, 0);
+    assert.equal(createdJson.inquiry.estimatedBudget, 'Subject to Formal Assessment');
+    assert.equal(createdJson.emailDelivery.overallStatus, 'provider_accepted');
+    assert.ok(store.outbox.length >= 2);
+    for (const emailItem of store.outbox) {
+      assert.equal(/\$\s*\d|₱\s*\d/i.test(emailItem.htmlBody), false, 'New inquiry emails must not contain service pricing');
+      assert.equal(/\$\s*\d|₱\s*\d/i.test(emailItem.textBody), false, 'New inquiry text emails must not contain service pricing');
+      assert.ok(
+        emailItem.textBody.includes('+1 (307) 419-4277') || emailItem.htmlBody.includes('+1 (307) 419-4277'),
+        'New inquiry emails should include official corporate telephone'
+      );
+    }
     createdReference = createdJson.referenceId;
 
     // 6. Duplicate idempotencyKey returns original record cleanly without duplicating rows
@@ -579,16 +589,18 @@ test('10. Transactional email failure is persisted in outbox and retries succeed
     assert.equal(res.status, 201);
     const json = await res.json();
     assert.equal(json.emailDelivery.overallStatus, 'failed');
-    assert.equal(store.outbox.length, 2);
+    // 1 customer confirmation + 2 independent authorized internal recipient notifications
+    assert.equal(store.outbox.length, 3);
     assert.equal(store.outbox[0].status, 'failed');
     assert.ok(store.outbox[0].lastError?.includes('502'));
 
     // Recover transport & run outbox retry queue
     transport.shouldFail = false;
     const processed = await srv.emailService.processRetryQueue(10);
-    assert.equal(processed, 2);
-    assert.equal(store.outbox[0].status, 'sent');
-    assert.equal(store.outbox[1].status, 'sent');
+    assert.equal(processed, 3);
+    assert.equal(store.outbox[0].status, 'provider_accepted');
+    assert.equal(store.outbox[1].status, 'provider_accepted');
+    assert.equal(store.outbox[2].status, 'provider_accepted');
   } finally {
     await srv.close();
   }
@@ -698,7 +710,9 @@ test('13-14. AI Consultant deterministic grounding without GEMINI_API_KEY, input
     });
     assert.equal(chatRes.status, 200);
     const chatJson = await chatRes.json();
-    assert.ok(chatJson.replyText.includes('starting investments'));
+    assert.equal(/\$\s*\d|₱\s*\d/i.test(chatJson.replyText), false, 'AI reply must never disclose service pricing');
+    assert.ok(chatJson.replyText.includes('+1 (307) 419-4277'));
+    assert.ok(chatJson.replyText.includes('info@destriatech.com'));
     assert.ok(Array.isArray(chatJson.recommendedServiceIds));
 
     // 14. Honeypot & invalid inquiry payloads return 400

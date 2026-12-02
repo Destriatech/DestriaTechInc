@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { portfolioData } from '../data/portfolioData';
 import { PortfolioItem } from '../types';
-import { Layers, ArrowUpRight, Check, X } from 'lucide-react';
+import { Layers, ArrowUpRight, Check, X, Shield, Cpu, Film, ExternalLink } from 'lucide-react';
 
 export const PortfolioSection: React.FC = () => {
   const [selectedProject, setSelectedProject] = useState<PortfolioItem | null>(null);
@@ -32,7 +32,7 @@ export const PortfolioSection: React.FC = () => {
               Production Frameworks & Technical Showcases
             </h2>
             <p className="mt-3 text-sm sm:text-base text-slate-300 text-balance">
-              Rigorous corporate architectures, ACES color grading setups, and multi-agent AI matrices developed under Ophireum Network governance.
+              Rigorous corporate architectures, ACES color grading setups, and multi-agent AI matrices developed under DESTRIA NETWORK governance.
             </p>
           </div>
 
