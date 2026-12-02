@@ -28,17 +28,36 @@ export class NotFoundError extends Error {
 export interface SelectedServiceSnapshot {
   id: string;
   title: string;
-  startingUsd: number;
+  engagementLabel?: string;
+  assessmentBasis?: string;
+  deliveryType?: string;
+  startingUsd?: number;
   monthlyUsd?: number;
-  model: string;
+  model?: string;
   selectedOptionIds: string[];
 }
+
+export type RequestSourceChannel = 'Public Website' | 'AI Chat' | 'AI Voice';
+
+export type NotificationOutboxStatus =
+  | 'queued'
+  | 'processing'
+  | 'provider_accepted'
+  | 'sent'
+  | 'delivered'
+  | 'delivery_delayed'
+  | 'retry_scheduled'
+  | 'failed'
+  | 'bounced'
+  | 'complained'
+  | 'dead_letter'
+  | 'unconfigured';
 
 export interface SolutionRequestRecord {
   id: string;
   referenceCode: string;
   idempotencyKey?: string;
-  type: 'contact_form' | 'solution_builder';
+  type: 'contact_form' | 'contact_inquiry' | 'solution_builder';
   fullName: string;
   email: string;
   contactNumber: string;
@@ -53,11 +72,14 @@ export interface SolutionRequestRecord {
   estimatedOneTimeStartingUsd: number;
   estimatedMonthlyStartingUsd: number;
   estimatedBudget: string;
+  engagementScope?: string;
+  submissionTimezone?: string;
   preferredCurrency: 'USD' | 'PHP';
   phpConversionRate?: number;
   projectDescription: string;
   fileName?: string;
   privacyConsent: boolean;
+  commercialPolicyConsent?: boolean;
   status: 'submitted' | 'under_review' | 'proposal_sent' | 'archived';
   emailDeliveryStatus: 'pending' | 'sent' | 'failed' | 'unconfigured';
   sourceChannel: string;
@@ -74,9 +96,13 @@ export interface AppointmentRecord {
   phone: string;
   companyName: string;
   briefReferenceCode?: string;
+  executivePathway?: 'ceo' | 'cto' | 'advisory';
   consultationType: 'video' | 'phone' | 'in_person';
+  consultationPurpose?: string;
+  selectedSolution?: string;
   scheduledDate: string;
   scheduledTimeSlot: string;
+  utcScheduledAt?: string;
   durationMinutes: number;
   clientTimezone: string;
   meetingLink?: string;
@@ -86,47 +112,104 @@ export interface AppointmentRecord {
   calendarSyncStatus: 'synced' | 'pending' | 'failed' | 'unconfigured';
   calendarEventId?: string;
   managementTokenHash?: string;
+  sourceChannel?: string;
+  availabilityVerified?: boolean;
   notes?: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export type EmailDeliveryState =
-  | 'queued'
-  | 'provider_accepted'
-  | 'sent'
-  | 'delivered'
-  | 'bounced'
-  | 'failed'
-  | 'retrying'
-  | 'unconfigured';
-
 export interface EmailOutboxRecord {
   id: string;
   dedupeKey: string;
-  entityType: 'solution_request' | 'appointment' | 'order' | 'support' | 'security';
+  entityType: 'solution_request' | 'appointment';
   entityReference: string;
   recipientEmail: string;
+  replyTo?: string;
+  idempotencyKey?: string;
+  requestSource?: string;
   notificationType:
     | 'customer_confirmation'
     | 'admin_alert'
     | 'appointment_request'
-    | 'appointment_update'
-    | 'order_update'
-    | 'security_alert';
+    | 'appointment_update';
   subject: string;
   htmlBody: string;
   textBody: string;
-  status: EmailDeliveryState;
+  status: NotificationOutboxStatus;
   provider: string;
   providerReference?: string;
   deliveryAttempts: number;
   lastError?: string;
   nextRetryAt?: string;
+  lastAttemptAt?: string;
+  providerAcceptedAt?: string;
+  deliveredAt?: string;
   sentAt?: string;
+  claimedBy?: string;
+  claimedAt?: string;
+  leaseExpiresAt?: string;
+  eventRevision?: number;
+  deadLetteredAt?: string;
+  bouncedAt?: string;
+  complainedAt?: string;
+  deliveryDelayedAt?: string;
+  lastWebhookEventId?: string;
+  lastWebhookEventAt?: string;
   metadata?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CreateOutboxInput {
+  dedupeKey: string;
+  entityType: 'solution_request' | 'appointment';
+  entityReference: string;
+  recipientEmail: string;
+  replyTo?: string;
+  idempotencyKey?: string;
+  requestSource?: string;
+  notificationType: EmailOutboxRecord['notificationType'];
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+  eventRevision?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UpdateOutboxPatch {
+  status: NotificationOutboxStatus;
+  providerReference?: string;
+  deliveryAttempts: number;
+  lastError?: string | null;
+  nextRetryAt?: string | null;
+  lastAttemptAt?: string | null;
+  providerAcceptedAt?: string | null;
+  deliveredAt?: string | null;
+  sentAt?: string | null;
+  claimedBy?: string | null;
+  claimedAt?: string | null;
+  leaseExpiresAt?: string | null;
+  deadLetteredAt?: string | null;
+  bouncedAt?: string | null;
+  complainedAt?: string | null;
+  deliveryDelayedAt?: string | null;
+  lastWebhookEventId?: string | null;
+  lastWebhookEventAt?: string | null;
+}
+
+export interface NotificationWebhookEventRecord {
+  id: string;
+  provider: string;
+  providerEventId: string;
+  eventType: string;
+  providerMessageId?: string;
+  eventTimestampUtc: string;
+  reconciled: boolean;
+  outboxId?: string;
+  payload: Record<string, unknown>;
+  receivedAt: string;
+  reconciledAt?: string;
 }
 
 export interface AuditLogRecord {
@@ -141,30 +224,18 @@ export interface AuditLogRecord {
   createdAt: string;
 }
 
-export type AdminRole =
-  | 'super_admin'
-  | 'admin'
-  | 'operations_manager'
-  | 'finance_officer'
-  | 'sales_officer'
-  | 'project_manager'
-  | 'developer'
-  | 'support_officer'
-  | 'auditor';
-
 export interface AdminUserRecord {
   id: string;
   email: string;
   fullName: string;
-  role: AdminRole;
+  role: 'admin' | 'super_admin';
   isActive: boolean;
-  mfaEnabled?: boolean;
 }
 
 export interface CreateSolutionRequestInput {
   referenceCode: string;
   idempotencyKey?: string;
-  type: 'contact_form' | 'solution_builder';
+  type: 'contact_form' | 'contact_inquiry' | 'solution_builder';
   fullName: string;
   email: string;
   contactNumber: string;
@@ -179,11 +250,15 @@ export interface CreateSolutionRequestInput {
   estimatedOneTimeStartingUsd: number;
   estimatedMonthlyStartingUsd: number;
   estimatedBudget: string;
+  engagementScope?: string;
+  submissionTimezone?: string;
   preferredCurrency: 'USD' | 'PHP';
   phpConversionRate?: number;
   projectDescription: string;
   fileName?: string;
   privacyConsent: boolean;
+  commercialPolicyConsent?: boolean;
+  sourceChannel?: string;
   clientIp?: string;
 }
 
@@ -195,9 +270,13 @@ export interface CreateAppointmentInput {
   phone: string;
   companyName: string;
   briefReferenceCode?: string;
+  executivePathway?: 'ceo' | 'cto' | 'advisory';
   consultationType: 'video' | 'phone' | 'in_person';
+  consultationPurpose?: string;
+  selectedSolution?: string;
   scheduledDate: string;
   scheduledTimeSlot: string;
+  utcScheduledAt?: string;
   durationMinutes: number;
   clientTimezone: string;
   meetingLink?: string;
@@ -207,6 +286,8 @@ export interface CreateAppointmentInput {
   calendarSyncStatus: 'synced' | 'pending' | 'failed' | 'unconfigured';
   calendarEventId?: string;
   managementTokenHash: string;
+  sourceChannel?: string;
+  availabilityVerified?: boolean;
   notes?: string;
 }
 
@@ -219,14 +300,18 @@ export interface DatabaseRepository {
     record: SolutionRequestRecord;
     created: boolean;
   }>;
+  createSolutionRequestWithOutbox?(
+    input: CreateSolutionRequestInput,
+    outboxItems: CreateOutboxInput[]
+  ): Promise<{
+    record: SolutionRequestRecord;
+    created: boolean;
+    outboxRecords: EmailOutboxRecord[];
+  }>;
   updateSolutionRequestEmailStatus(
     referenceCode: string,
     emailDeliveryStatus: 'pending' | 'sent' | 'failed' | 'unconfigured'
   ): Promise<void>;
-  updateSolutionRequestStatus?(
-    referenceCode: string,
-    status: SolutionRequestRecord['status']
-  ): Promise<SolutionRequestRecord>;
   listSolutionRequests(options: {
     limit: number;
     offset: number;
@@ -237,6 +322,14 @@ export interface DatabaseRepository {
   createAppointment(input: CreateAppointmentInput): Promise<{
     record: AppointmentRecord;
     created: boolean;
+  }>;
+  createAppointmentWithOutbox?(
+    input: CreateAppointmentInput,
+    outboxItems: CreateOutboxInput[]
+  ): Promise<{
+    record: AppointmentRecord;
+    created: boolean;
+    outboxRecords: EmailOutboxRecord[];
   }>;
   getAppointmentByReference(referenceCode: string): Promise<AppointmentRecord | null>;
   updateAppointment(
@@ -253,37 +346,39 @@ export interface DatabaseRepository {
     total: number;
   }>;
 
-  createOutboxRecord(input: {
-    dedupeKey: string;
-    entityType: EmailOutboxRecord['entityType'];
-    entityReference: string;
-    recipientEmail: string;
-    notificationType: EmailOutboxRecord['notificationType'];
-    subject: string;
-    htmlBody: string;
-    textBody: string;
-    metadata?: Record<string, unknown>;
-  }): Promise<{ record: EmailOutboxRecord; created: boolean }>;
-  updateOutboxStatus(
-    id: string,
-    patch: {
-      status: EmailOutboxRecord['status'];
-      providerReference?: string;
-      deliveryAttempts: number;
-      lastError?: string;
-      nextRetryAt?: string | null;
-      sentAt?: string | null;
-    }
-  ): Promise<void>;
-  updateOutboxByProviderReference?(
-    providerReference: string,
-    status: EmailDeliveryState,
-    lastError?: string
-  ): Promise<boolean>;
+  createOutboxRecord(input: CreateOutboxInput): Promise<{ record: EmailOutboxRecord; created: boolean }>;
+  updateOutboxStatus(id: string, patch: UpdateOutboxPatch): Promise<void>;
   listRetryableOutbox(limit?: number): Promise<EmailOutboxRecord[]>;
-  listOutboxRecords?(options?: { status?: EmailDeliveryState; limit?: number }): Promise<EmailOutboxRecord[]>;
-  getOutboxRecordById?(id: string): Promise<EmailOutboxRecord | null>;
-  resetOutboxForManualRetry?(id: string): Promise<EmailOutboxRecord | null>;
+  claimRetryableOutbox?(
+    workerId: string,
+    limit?: number,
+    leaseSeconds?: number
+  ): Promise<EmailOutboxRecord[]>;
+  findOutboxByProviderReference?(providerReference: string): Promise<EmailOutboxRecord | null>;
+  getOutboxById?(id: string): Promise<EmailOutboxRecord | null>;
+  listOutboxByEntity?(
+    entityType: 'solution_request' | 'appointment',
+    entityReference: string
+  ): Promise<EmailOutboxRecord[]>;
+  listOutboxRecords?(options: {
+    limit: number;
+    offset: number;
+    status?: string;
+    entityReference?: string;
+  }): Promise<{ records: EmailOutboxRecord[]; total: number }>;
+
+  recordWebhookEventOnce?(input: {
+    provider: string;
+    providerEventId: string;
+    eventType: string;
+    providerMessageId?: string;
+    eventTimestampUtc: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ record: NotificationWebhookEventRecord; inserted: boolean }>;
+  listPendingWebhookEventsByMessageId?(
+    providerMessageId: string
+  ): Promise<NotificationWebhookEventRecord[]>;
+  markWebhookEventReconciled?(eventId: string, outboxId: string): Promise<void>;
 
   writeAuditLog(input: Omit<AuditLogRecord, 'id' | 'createdAt'>): Promise<void>;
   listAuditLogs(options: { limit: number; offset: number }): Promise<{
@@ -293,4 +388,11 @@ export interface DatabaseRepository {
 
   findActiveAdminByEmail(email: string, authUserId?: string): Promise<AdminUserRecord | null>;
   verifySupabaseUserToken(token: string): Promise<{ id: string; email: string } | null>;
+  revokeAdminSessionToken?(input: {
+    jti: string;
+    adminEmail: string;
+    expiresAtIso: string;
+    reason?: string;
+  }): Promise<void>;
+  isAdminSessionTokenRevoked?(jti: string): Promise<boolean>;
 }

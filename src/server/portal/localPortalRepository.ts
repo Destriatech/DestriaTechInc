@@ -1,26 +1,31 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { corporateIdentity } from '../../data/companyConfig';
 import {
+  ROUTES,
+  buildOrderDetailRoute,
+  buildProjectDetailRoute,
+} from '../../config/routes';
+import {
+  ApprovedProposalRecord,
   ClientActivityLogRecord,
   ClientAddressRecord,
   CreditTransactionRecord,
   CreditTransactionType,
   CreditWalletRecord,
-  CustomerOrganizationRecord,
+  USD_TO_PHP_REFERENCE_RATE,
   CustomPackageInquiryRecord,
-  DigitalDownloadLogRecord,
-  DigitalEntitlementRecord,
   DiscountCodeRecord,
+  FileScanStatus,
   InvoiceRecord,
   NotificationRecord,
   OrderRecord,
-  OrderStatus,
   PaymentProviderId,
   PaymentRecord,
   PaymentRefundRecord,
+  PaymentStatus,
   PaymentWebhookEventRecord,
-  PortalConsentRecord,
   PortalCurrency,
   PortalProfileRecord,
   PortalRepository,
@@ -40,35 +45,29 @@ import {
   SubscriptionRecord,
   SupportTicketCategory,
   SupportTicketRecord,
-  SupportTicketStatus,
-  UserMfaState,
 } from './types';
 import {
   PORTAL_DISCOUNT_CODES,
   PORTAL_INITIAL_PRODUCTS,
   PORTAL_PRODUCT_CATEGORIES,
 } from './catalogSeed';
-import { AtomicPaymentReferenceAllocator } from './paymentReference';
 
 interface PortalStoreState {
   users: PortalUserRecord[];
   profiles: PortalProfileRecord[];
-  organizations: CustomerOrganizationRecord[];
-  userMfa: Record<string, UserMfaState>;
   addresses: ClientAddressRecord[];
   sessions: PortalSessionRecord[];
   categories: ProductCategoryRecord[];
   products: ProductRecord[];
   discountCodes: DiscountCodeRecord[];
   customInquiries: CustomPackageInquiryRecord[];
+  approvedProposals: ApprovedProposalRecord[];
   carts: ShoppingCartRecord[];
   orders: OrderRecord[];
   payments: PaymentRecord[];
   refunds: PaymentRefundRecord[];
   webhookEvents: PaymentWebhookEventRecord[];
   invoices: InvoiceRecord[];
-  digitalEntitlements: DigitalEntitlementRecord[];
-  digitalDownloadLogs: DigitalDownloadLogRecord[];
   wallets: CreditWalletRecord[];
   creditTransactions: CreditTransactionRecord[];
   subscriptions: SubscriptionRecord[];
@@ -81,7 +80,6 @@ interface PortalStoreState {
   supportTickets: SupportTicketRecord[];
   notifications: NotificationRecord[];
   activities: ClientActivityLogRecord[];
-  consents: PortalConsentRecord[];
   counters: {
     order: number;
     invoice: number;
@@ -89,6 +87,7 @@ interface PortalStoreState {
     ticket: number;
     revision: number;
     inquiry: number;
+    proposal: number;
   };
 }
 
@@ -109,22 +108,19 @@ function createEmptyState(): PortalStoreState {
   return {
     users: [],
     profiles: [],
-    organizations: [],
-    userMfa: {},
     addresses: [],
     sessions: [],
     categories: structuredClone(PORTAL_PRODUCT_CATEGORIES),
     products: structuredClone(PORTAL_INITIAL_PRODUCTS),
     discountCodes: structuredClone(PORTAL_DISCOUNT_CODES),
     customInquiries: [],
+    approvedProposals: [],
     carts: [],
     orders: [],
     payments: [],
     refunds: [],
     webhookEvents: [],
     invoices: [],
-    digitalEntitlements: [],
-    digitalDownloadLogs: [],
     wallets: [],
     creditTransactions: [],
     subscriptions: [],
@@ -137,19 +133,16 @@ function createEmptyState(): PortalStoreState {
     supportTickets: [],
     notifications: [],
     activities: [],
-    consents: [],
-    counters: { order: 1000, invoice: 1000, project: 100, ticket: 100, revision: 1, inquiry: 100 },
+    counters: { order: 1000, invoice: 1000, project: 100, ticket: 100, revision: 1, inquiry: 100, proposal: 100 },
   };
 }
 
 export class LocalPortalRepository implements PortalRepository {
-  public readonly mode: 'supabase' | 'local_dev' = 'local_dev';
-  public readonly supabaseWritePersistenceImplemented: boolean = false;
-  protected state: PortalStoreState;
+  public readonly mode: PortalRepository['mode'] = 'local_dev';
+  private state: PortalStoreState;
   private readonly persistDir: string | null;
   private readonly filesDir: string | null;
   private readonly memoryFileBlobs = new Map<string, Buffer>();
-  protected readonly paymentRefAllocator = new AtomicPaymentReferenceAllocator();
 
   constructor(options?: { persistDir?: string | null }) {
     this.persistDir = options?.persistDir ?? null;
@@ -278,17 +271,17 @@ export class LocalPortalRepository implements PortalRepository {
     await this.addNotification({
       userId,
       type: 'account_verification',
-      title: 'Welcome to Ophireum Multimedia Client Portal',
+      title: 'Welcome to DESTRIA TECH INC Client Portal',
       body: 'Please verify your email address to protect your account and receive order and project updates.',
-      linkPath: '/portal/verify-email',
+      linkPath: ROUTES.PORTAL.VERIFY_EMAIL,
     });
 
     await this.addActivity({
       userId,
       eventType: 'account_created',
       title: 'Client account created',
-      detail: 'Registered for Ophireum Multimedia Client Portal.',
-      relatedPath: '/portal/profile',
+      detail: 'Registered for DESTRIA TECH INC Client Portal.',
+      relatedPath: ROUTES.PORTAL.PROFILE,
     });
 
     this.persist();
@@ -310,7 +303,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'email_verified',
       title: 'Email address verified',
       detail: `${user.email} has been verified.`,
-      relatedPath: '/portal/security',
+      relatedPath: ROUTES.PORTAL.SECURITY,
     });
     this.persist();
     return user;
@@ -402,46 +395,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'account_closure_requested',
       title: 'Account closure request submitted',
       detail: reason || 'Submitted via Security Settings. Financial records retained per statutory law.',
-      relatedPath: '/portal/security',
-    });
-    this.persist();
-    return user;
-  }
-
-  async suspendUser(userId: string, reason: string, actor: string): Promise<PortalUserRecord | null> {
-    const user = this.state.users.find((u) => u.id === userId);
-    if (!user) return null;
-    const ts = this.now();
-    user.accountStatus = 'suspended';
-    user.suspendedAt = ts;
-    user.suspensionReason = reason.trim() || 'Suspended by administrator';
-    user.updatedAt = ts;
-    await this.revokeAllUserSessions(userId);
-    await this.addActivity({
-      userId,
-      eventType: 'account_suspended',
-      title: 'Account suspended',
-      detail: `Suspended by ${actor}: ${user.suspensionReason}`,
-      relatedPath: '/portal/security',
-    });
-    this.persist();
-    return user;
-  }
-
-  async reactivateUser(userId: string, actor: string): Promise<PortalUserRecord | null> {
-    const user = this.state.users.find((u) => u.id === userId);
-    if (!user) return null;
-    const ts = this.now();
-    user.accountStatus = 'active';
-    user.suspendedAt = undefined;
-    user.suspensionReason = undefined;
-    user.updatedAt = ts;
-    await this.addActivity({
-      userId,
-      eventType: 'account_reactivated',
-      title: 'Account reactivated',
-      detail: `Reactivated by ${actor}`,
-      relatedPath: '/portal/security',
+      relatedPath: ROUTES.PORTAL.SECURITY,
     });
     this.persist();
     return user;
@@ -663,14 +617,14 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'order_created',
       title: `Custom Package Inquiry ${record.referenceNumber}`,
       body: 'Your enterprise package request has been logged for review by our operations team.',
-      linkPath: '/portal/store',
+      linkPath: ROUTES.PORTAL.STORE,
     });
     await this.addActivity({
       userId: input.userId,
       eventType: 'custom_inquiry_submitted',
       title: `Submitted custom inquiry ${record.referenceNumber}`,
       detail: `${input.companyName} — ${input.requiredServices.join(', ')}`,
-      relatedPath: '/portal/store',
+      relatedPath: ROUTES.PORTAL.STORE,
     });
     this.persist();
     return record;
@@ -680,6 +634,100 @@ export class LocalPortalRepository implements PortalRepository {
     return this.state.customInquiries
       .filter((i) => i.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  // ---- Server-Authorized Commercial Proposals ----
+  async createApprovedProposal(input: {
+    userId: string;
+    inquiryId?: string;
+    title: string;
+    scopeSummary: string;
+    currency: PortalCurrency;
+    items: Array<{
+      productId: string;
+      packageId: string;
+      productSlug: string;
+      productName: string;
+      packageName: string;
+      billingType: 'one_time' | 'subscription_monthly' | 'credit_pack';
+      quantity: number;
+      unitPriceMinor: number;
+      creditsAllocated: number;
+      revisionLimit: number;
+    }>;
+    issuedBy?: string;
+    expiresInDays?: number;
+  }): Promise<ApprovedProposalRecord> {
+    this.state.counters.proposal += 1;
+    const ts = this.now();
+    const hydratedItems = input.items.map((item) => ({
+      ...item,
+      id: crypto.randomUUID(),
+      lineTotalMinor: item.unitPriceMinor * item.quantity,
+    }));
+    const subtotalMinor = hydratedItems.reduce((sum, item) => sum + item.lineTotalMinor, 0);
+    const taxMinor = 0;
+    const totalMinor = subtotalMinor + taxMinor;
+    const expiresAt = new Date(
+      Date.now() + (input.expiresInDays ?? 30) * 24 * 60 * 60 * 1000
+    ).toISOString();
+
+    const record: ApprovedProposalRecord = {
+      id: crypto.randomUUID(),
+      proposalNumber: `DTI-PROP-${new Date().getFullYear()}-${String(this.state.counters.proposal).padStart(4, '0')}`,
+      userId: input.userId,
+      inquiryId: input.inquiryId,
+      title: input.title,
+      scopeSummary: input.scopeSummary,
+      currency: input.currency,
+      fxRateSnapshot: USD_TO_PHP_REFERENCE_RATE,
+      subtotalMinor,
+      taxMinor,
+      totalMinor,
+      status: 'approved',
+      items: hydratedItems,
+      issuedBy: input.issuedBy || `${corporateIdentity.legalName} Commercial Review Desk`,
+      issuedAt: ts,
+      expiresAt,
+    };
+
+    this.state.approvedProposals.push(record);
+    await this.addNotification({
+      userId: input.userId,
+      type: 'order_created',
+      title: `Formal Commercial Proposal ${record.proposalNumber}`,
+      body: `Your approved customized enterprise proposal "${record.title}" is ready for review inside your Client Portal.`,
+      linkPath: ROUTES.PORTAL.CART,
+    });
+    this.persist();
+    return record;
+  }
+
+  async listApprovedProposals(userId: string): Promise<ApprovedProposalRecord[]> {
+    return this.state.approvedProposals
+      .filter((p) => p.userId === userId)
+      .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
+  }
+
+  async getApprovedProposalById(userId: string, proposalId: string): Promise<ApprovedProposalRecord | null> {
+    return (
+      this.state.approvedProposals.find((p) => p.id === proposalId && p.userId === userId) || null
+    );
+  }
+
+  async markProposalAccepted(
+    userId: string,
+    proposalId: string,
+    orderId: string
+  ): Promise<ApprovedProposalRecord | null> {
+    const proposal = this.state.approvedProposals.find(
+      (p) => p.id === proposalId && p.userId === userId
+    );
+    if (!proposal) return null;
+    proposal.status = 'accepted';
+    proposal.acceptedOrderId = orderId;
+    this.persist();
+    return proposal;
   }
 
   // ---- Cart ----
@@ -729,7 +777,6 @@ export class LocalPortalRepository implements PortalRepository {
       ...input,
       id: orderId,
       orderNumber,
-      expiresAt: input.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       items: input.items.map((item) => ({ ...item, orderId })),
       createdAt: ts,
       updatedAt: ts,
@@ -749,10 +796,10 @@ export class LocalPortalRepository implements PortalRepository {
       totalMinor: input.totalMinor,
       paymentStatus: input.paymentStatus,
       issuingCompany: {
-        name: 'OPHIREUM MULTIMEDIA PRODUCTION',
-        registrationNo: 'DTI Philippines Reg. No. 7567003',
-        address: 'KMC | One West Aeropark, 5th Floor & Penthouse, Clark Freeport Zone, Pampanga 2010, PH',
-        email: 'contact@ophireummultimedia.com',
+        name: process.env.DESTRIA_LEGAL_NAME || corporateIdentity.legalName,
+        registrationNo: process.env.DESTRIA_REGISTRATION_NO || corporateIdentity.networkName,
+        address: process.env.DESTRIA_REGISTERED_ADDRESS || corporateIdentity.headquarters.fullAddress,
+        email: process.env.DESTRIA_CORPORATE_EMAIL || corporateIdentity.contact.email,
       },
       clientBilling: input.billingDetails,
       lineItems: order.items.map((item) => ({
@@ -821,21 +868,21 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'order_created',
       title: `Order ${orderNumber} Created`,
       body: `Invoice ${invoiceNumber} issued. Awaiting server-verified payment confirmation.`,
-      linkPath: `/portal/orders/${orderId}`,
+      linkPath: buildOrderDetailRoute(orderId),
     });
     await this.addNotification({
       userId: input.userId,
       type: 'invoice_generated',
       title: `Invoice ${invoiceNumber} Ready`,
       body: `View or download your itemized invoice for order ${orderNumber}.`,
-      linkPath: '/portal/invoices',
+      linkPath: ROUTES.PORTAL.INVOICES,
     });
     await this.addActivity({
       userId: input.userId,
       eventType: 'order_created',
       title: `Order ${orderNumber} placed`,
       detail: `${order.items.length} item(s) · Status: Pending Payment`,
-      relatedPath: `/portal/orders/${orderId}`,
+      relatedPath: buildOrderDetailRoute(orderId),
     });
 
     this.persist();
@@ -898,57 +945,145 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'order_cancellation',
       title: `Cancellation submitted for ${order.orderNumber}`,
       detail: reason.trim() || 'Client cancellation request',
-      relatedPath: `/portal/orders/${order.id}`,
+      relatedPath: buildOrderDetailRoute(order.id),
     });
     this.persist();
     return order;
   }
 
-  async expireStaleOrders(nowDate: Date = new Date()): Promise<OrderRecord[]> {
-    const nowMs = nowDate.getTime();
-    const ts = nowDate.toISOString();
-    const expired: OrderRecord[] = [];
-    for (const order of this.state.orders) {
-      if (
-        ['unpaid', 'pending'].includes(order.paymentStatus) &&
-        order.fulfillmentStatus === 'pending_payment' &&
-        order.expiresAt &&
-        Date.parse(order.expiresAt) <= nowMs
-      ) {
-        order.paymentStatus = 'cancelled';
-        order.fulfillmentStatus = 'cancelled';
-        order.cancellationReason = 'Order expired after unpaid checkout window';
-        order.updatedAt = ts;
-        order.timeline.push({
-          status: 'cancelled',
-          label: 'Order Expired',
-          note: 'Unpaid order automatically expired after checkout window.',
-          timestamp: ts,
-        });
-        const pendingCreditsTotal = order.items.reduce((sum, i) => sum + i.creditsAllocated * i.quantity, 0);
-        if (pendingCreditsTotal > 0) {
-          const wallet = await this.getWallet(order.userId);
-          wallet.pendingCredits = Math.max(0, wallet.pendingCredits - pendingCreditsTotal);
-          wallet.updatedAt = ts;
-        }
-        const inv = this.state.invoices.find((i) => i.orderId === order.id);
-        if (inv) inv.paymentStatus = 'cancelled';
-        const pay = this.state.payments.find((p) => p.orderId === order.id);
-        if (pay) {
-          pay.status = 'cancelled';
-          pay.failureReason = 'Order checkout window expired';
-          pay.updatedAt = ts;
-        }
-        expired.push(order);
-      }
-    }
-    if (expired.length > 0) this.persist();
-    return expired;
-  }
-
   async listPayments(userId: string): Promise<PaymentRecord[]> {
     return this.state.payments
       .filter((p) => p.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async getPaymentByIdInternal(paymentId: string): Promise<PaymentRecord | null> {
+    return this.state.payments.find((p) => p.id === paymentId) || null;
+  }
+
+  async updatePaymentInitiation(
+    paymentId: string,
+    patch: {
+      providerTransactionId?: string;
+      checkoutUrl?: string;
+      environment: 'disabled' | 'sandbox' | 'live';
+      status?: PaymentStatus;
+      failureReason?: string;
+    }
+  ): Promise<PaymentRecord | null> {
+    const payment = this.state.payments.find((p) => p.id === paymentId);
+    if (!payment) return null;
+    if (patch.providerTransactionId) payment.providerTransactionId = patch.providerTransactionId;
+    if (patch.checkoutUrl !== undefined) payment.checkoutUrl = patch.checkoutUrl;
+    payment.environment = patch.environment;
+    if (patch.status) payment.status = patch.status;
+    if (patch.failureReason !== undefined) payment.failureReason = patch.failureReason;
+    payment.updatedAt = this.now();
+    this.persist();
+    return payment;
+  }
+
+  async recordAuthorizedRefund(input: {
+    paymentId: string;
+    orderId: string;
+    provider: PaymentProviderId;
+    providerTransactionId?: string;
+    providerRefundId?: string;
+    amountMinor: number;
+    currency: PortalCurrency;
+    reason: string;
+    status: 'pending' | 'succeeded' | 'failed';
+    idempotencyKey: string;
+    requestedBy: string;
+    approvedBy?: string;
+  }): Promise<{
+    refund: PaymentRefundRecord;
+    payment?: PaymentRecord;
+    order?: OrderRecord;
+    deduplicated: boolean;
+  }> {
+    if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
+      throw new Error('Refund amountMinor must be a positive integer in minor currency units.');
+    }
+
+    const existing = this.state.refunds.find((r) => r.idempotencyKey === input.idempotencyKey);
+    if (existing) {
+      const existingPayment = this.state.payments.find((p) => p.id === existing.paymentId);
+      const existingOrder = this.state.orders.find((o) => o.id === existing.orderId);
+      return {
+        refund: existing,
+        payment: existingPayment,
+        order: existingOrder,
+        deduplicated: true,
+      };
+    }
+
+    const payment = this.state.payments.find((p) => p.id === input.paymentId);
+    if (!payment) {
+      throw new Error('Payment record not found.');
+    }
+    const order = this.state.orders.find((o) => o.id === input.orderId);
+    const alreadyRefunded = payment.refundedMinor || 0;
+    const remaining = payment.amountMinor - alreadyRefunded;
+    if (input.status !== 'failed' && input.amountMinor > remaining) {
+      throw new Error(
+        `Requested refund (${input.amountMinor}) exceeds remaining refundable minor units (${remaining}).`
+      );
+    }
+
+    const ts = this.now();
+    const refund: PaymentRefundRecord = {
+      id: crypto.randomUUID(),
+      paymentId: input.paymentId,
+      orderId: input.orderId,
+      provider: input.provider,
+      providerTransactionId: input.providerTransactionId,
+      providerRefundId: input.providerRefundId,
+      amountMinor: input.amountMinor,
+      currency: input.currency,
+      reason: input.reason.trim(),
+      status: input.status,
+      idempotencyKey: input.idempotencyKey,
+      requestedBy: input.requestedBy,
+      approvedBy: input.approvedBy,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    this.state.refunds.push(refund);
+
+    if (input.status === 'succeeded') {
+      const nextRefundedMinor = Math.min(payment.amountMinor, alreadyRefunded + input.amountMinor);
+      payment.refundedMinor = nextRefundedMinor;
+      payment.status = nextRefundedMinor >= payment.amountMinor ? 'refunded' : 'partially_refunded';
+      payment.updatedAt = ts;
+
+      if (order) {
+        order.paymentStatus = payment.status;
+        if (payment.status === 'refunded') {
+          order.fulfillmentStatus = 'cancelled';
+        }
+        order.timeline.push({
+          status: order.fulfillmentStatus,
+          label: payment.status === 'refunded' ? 'Order Fully Refunded' : 'Partial Refund Recorded',
+          note: `Authorized refund of ${input.amountMinor} minor ${input.currency} units (${input.providerRefundId || refund.id}) by ${input.requestedBy}.`,
+          timestamp: ts,
+        });
+        order.updatedAt = ts;
+      }
+
+      const invoice = this.state.invoices.find((i) => i.orderId === input.orderId);
+      if (invoice) {
+        invoice.paymentStatus = payment.status;
+      }
+    }
+
+    this.persist();
+    return { refund, payment, order, deduplicated: false };
+  }
+
+  async listRefundsByPaymentId(paymentId: string): Promise<PaymentRefundRecord[]> {
+    return this.state.refunds
+      .filter((r) => r.paymentId === paymentId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
@@ -971,14 +1106,7 @@ export class LocalPortalRepository implements PortalRepository {
     currency: PortalCurrency;
     eventStatus: 'paid' | 'failed' | 'refunded';
     payloadSummary: Record<string, unknown>;
-  }): Promise<{
-    deduplicated: boolean;
-    order?: OrderRecord;
-    creditsAllocated: number;
-    projectCreated?: ProjectRecord;
-    ophireumPaymentReference?: string;
-    entitlementsCreated?: DigitalEntitlementRecord[];
-  }> {
+  }): Promise<{ deduplicated: boolean; order?: OrderRecord; creditsAllocated: number; projectCreated?: ProjectRecord }> {
     const existingEvent = this.state.webhookEvents.find(
       (e) => e.provider === input.provider && e.providerEventId === input.providerEventId
     );
@@ -1048,14 +1176,13 @@ export class LocalPortalRepository implements PortalRepository {
         throw new Error(`Order in status "${order.paymentStatus}" cannot transition to paid`);
       }
 
-      const ophireumPaymentReference = await this.allocatePaymentReference();
       order.paymentStatus = 'paid';
-      order.paymentReference = ophireumPaymentReference;
+      order.paymentReference = input.providerTransactionId;
       order.fulfillmentStatus = order.projectRequirements?.instructions ? 'confirmed' : 'awaiting_project_brief';
       order.timeline.push({
         status: 'confirmed',
         label: 'Payment Verified & Order Confirmed',
-        note: `Verified via ${input.provider} webhook (${input.providerTransactionId}). Payment Reference: ${ophireumPaymentReference}.`,
+        note: `Verified via ${input.provider} webhook (${input.providerTransactionId}).`,
         timestamp: ts,
       });
       order.updatedAt = ts;
@@ -1081,34 +1208,11 @@ export class LocalPortalRepository implements PortalRepository {
             ? 'subscription_allocation'
             : 'package_purchase',
           amount: totalCredits,
-          description: `Verified payment allocation for order ${order.orderNumber} (${ophireumPaymentReference})`,
+          description: `Verified payment allocation for order ${order.orderNumber}`,
           relatedOrderId: order.id,
           idempotencyKey: `credit-alloc:${order.id}`,
         });
         creditsAllocated = totalCredits;
-      }
-
-      // Provision digital entitlements for confirmed orders
-      const entitlementsCreated: DigitalEntitlementRecord[] = [];
-      for (const item of order.items) {
-        const entitlement: DigitalEntitlementRecord = {
-          id: crypto.randomUUID(),
-          userId: order.userId,
-          orderId: order.id,
-          orderNumber: order.orderNumber,
-          productId: item.productId,
-          productName: item.productName,
-          packageName: item.packageName,
-          licenseKey: `OPM-LIC-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-          versionLabel: '1.0.0',
-          maxDownloads: 10,
-          downloadCount: 0,
-          status: 'active',
-          expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
-          createdAt: ts,
-        };
-        this.state.digitalEntitlements.push(entitlement);
-        entitlementsCreated.push(entitlement);
       }
 
       // Activate ONLY pending subscriptions belonging strictly to THIS order
@@ -1145,24 +1249,12 @@ export class LocalPortalRepository implements PortalRepository {
       await this.addNotification({
         userId: order.userId,
         type: 'payment_confirmed',
-        title: `Payment Confirmed (${ophireumPaymentReference})`,
+        title: `Payment Confirmed for ${order.orderNumber}`,
         body: creditsAllocated > 0
-          ? `Order ${order.orderNumber} verified and ${creditsAllocated.toLocaleString()} credits added to your wallet.`
-          : `Order ${order.orderNumber} verified. Production intake and digital entitlements are now active.`,
-        linkPath: `/portal/orders/${order.id}`,
+          ? `Payment verified and ${creditsAllocated.toLocaleString()} credits added to your wallet.`
+          : 'Your payment has been verified and production intake is now active.',
+        linkPath: buildOrderDetailRoute(order.id),
       });
-
-      webhookRecord.processingStatus = 'processed';
-      webhookRecord.processedAt = this.now();
-      this.persist();
-      return {
-        deduplicated: false,
-        order,
-        creditsAllocated,
-        projectCreated,
-        ophireumPaymentReference,
-        entitlementsCreated,
-      };
     } else if (input.eventStatus === 'failed') {
       if (!['unpaid', 'pending', 'processing'].includes(order.paymentStatus)) {
         webhookRecord.processingStatus = 'failed';
@@ -1193,7 +1285,7 @@ export class LocalPortalRepository implements PortalRepository {
         type: 'payment_failed',
         title: `Payment Failed for ${order.orderNumber}`,
         body: 'The payment provider reported an unsuccessful transaction. You may retry checkout.',
-        linkPath: `/portal/orders/${order.id}`,
+        linkPath: buildOrderDetailRoute(order.id),
       });
     } else if (input.eventStatus === 'refunded') {
       if (order.paymentStatus !== 'paid') {
@@ -1212,12 +1304,6 @@ export class LocalPortalRepository implements PortalRepository {
         payment.updatedAt = ts;
       }
       if (invoice) invoice.paymentStatus = 'refunded';
-      // Revoke digital entitlements on refunded order
-      for (const ent of this.state.digitalEntitlements) {
-        if (ent.orderId === order.id) {
-          ent.status = 'revoked';
-        }
-      }
     }
 
     webhookRecord.processingStatus = 'processed';
@@ -1321,119 +1407,10 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'subscription_update',
       title: `Subscription Cancelled — ${sub.planName}`,
       body: 'Your subscription cancellation has been recorded. No recurring charge will occur.',
-      linkPath: '/portal/subscriptions',
+      linkPath: ROUTES.PORTAL.SUBSCRIPTIONS,
     });
     this.persist();
     return sub;
-  }
-
-  async renewSubscription(
-    subscriptionId: string,
-    providerTransactionId?: string
-  ): Promise<{ subscription: SubscriptionRecord; creditsAllocated: number } | null> {
-    const sub = this.state.subscriptions.find((s) => s.id === subscriptionId);
-    if (!sub || sub.status === 'cancelled' || sub.status === 'expired') return null;
-    const ts = this.now();
-    const nextEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    sub.status = 'active';
-    sub.currentPeriodStart = ts;
-    sub.currentPeriodEnd = nextEnd;
-    sub.gracePeriodEndsAt = undefined;
-    sub.failedRenewalCount = 0;
-    sub.lastRenewalAt = ts;
-    sub.updatedAt = ts;
-
-    let creditsAllocated = 0;
-    if (sub.creditsPerCycle > 0) {
-      await this.applyCreditLedgerEntry({
-        userId: sub.userId,
-        transactionType: 'subscription_allocation',
-        amount: sub.creditsPerCycle,
-        description: `Subscription renewal allocation for ${sub.planName}`,
-        relatedOrderId: sub.orderId,
-        idempotencyKey: providerTransactionId
-          ? `sub-renew:${sub.id}:${providerTransactionId}`
-          : `sub-renew:${sub.id}:${ts}`,
-      });
-      creditsAllocated = sub.creditsPerCycle;
-    }
-
-    await this.addNotification({
-      userId: sub.userId,
-      type: 'subscription_update',
-      title: `Subscription Renewed — ${sub.planName}`,
-      body: creditsAllocated > 0
-        ? `Your subscription renewed through ${nextEnd.slice(0, 10)} and ${creditsAllocated.toLocaleString()} credits were added.`
-        : `Your subscription renewed through ${nextEnd.slice(0, 10)}.`,
-      linkPath: '/portal/subscriptions',
-    });
-    this.persist();
-    return { subscription: sub, creditsAllocated };
-  }
-
-  async recordSubscriptionRenewalFailure(
-    subscriptionId: string,
-    reason: string,
-    graceDays = 7
-  ): Promise<SubscriptionRecord | null> {
-    const sub = this.state.subscriptions.find((s) => s.id === subscriptionId);
-    if (!sub || sub.status === 'cancelled') return null;
-    const ts = this.now();
-    const nextFailures = (sub.failedRenewalCount || 0) + 1;
-    sub.failedRenewalCount = nextFailures;
-    if (nextFailures >= 3) {
-      sub.status = 'suspended';
-    } else {
-      sub.status = 'past_due';
-      if (!sub.gracePeriodEndsAt) {
-        sub.gracePeriodEndsAt = new Date(Date.now() + graceDays * 24 * 60 * 60 * 1000).toISOString();
-      }
-    }
-    sub.updatedAt = ts;
-    await this.addNotification({
-      userId: sub.userId,
-      type: 'subscription_update',
-      title: sub.status === 'suspended' ? `Subscription Suspended — ${sub.planName}` : `Payment Past Due — ${sub.planName}`,
-      body: sub.status === 'suspended'
-        ? `Renewal failed ${nextFailures} times (${reason}). Update billing to reactivate.`
-        : `Renewal attempt failed (${reason}). Grace period active until ${(sub.gracePeriodEndsAt || ts).slice(0, 10)}.`,
-      linkPath: '/portal/subscriptions',
-    });
-    this.persist();
-    return sub;
-  }
-
-  async changeSubscriptionPlan(
-    userId: string,
-    subscriptionId: string,
-    newPackageId: string
-  ): Promise<{ subscription?: SubscriptionRecord; error?: string }> {
-    const sub = this.state.subscriptions.find((s) => s.id === subscriptionId && s.userId === userId);
-    if (!sub) return { error: 'Subscription not found.' };
-    if (sub.status === 'cancelled' || sub.status === 'expired') {
-      return { error: `Cannot change plan while subscription is ${sub.status}.` };
-    }
-    const found = await this.getPackageById(newPackageId);
-    if (!found || found.pkg.billingType !== 'subscription_monthly') {
-      return { error: 'Target package must be an active monthly subscription plan.' };
-    }
-    const ts = this.now();
-    sub.productId = found.product.id;
-    sub.packageId = found.pkg.id;
-    sub.planName = found.pkg.name;
-    sub.amountMinor = sub.currency === 'PHP' ? found.pkg.pricePhpMinor : found.pkg.priceUsdMinor;
-    sub.creditsPerCycle = found.pkg.creditsIncluded;
-    sub.inclusions = [...found.pkg.features];
-    sub.updatedAt = ts;
-    await this.addNotification({
-      userId,
-      type: 'subscription_update',
-      title: `Subscription Plan Updated — ${sub.planName}`,
-      body: `Plan updated to ${sub.planName} (${sub.creditsPerCycle.toLocaleString()} credits/cycle).`,
-      linkPath: '/portal/subscriptions',
-    });
-    this.persist();
-    return { subscription: sub };
   }
 
   // ---- Projects ----
@@ -1461,8 +1438,8 @@ export class LocalPortalRepository implements PortalRepository {
       ...input,
       id: projectId,
       referenceNumber,
-      assignedCoordinator: 'Ophireum Production Coordinator',
-      assignedTeam: 'Ophireum Creative Production Desk',
+      assignedCoordinator: 'Destria Tech Inc Solutions Coordinator',
+      assignedTeam: 'Destria Network Engineering & Production Desk',
       currentStage: input.description.trim() ? 'project_brief_received' : 'order_confirmed',
       progressPercent: input.description.trim() ? 20 : 10,
       revisionsUsed: 0,
@@ -1496,7 +1473,7 @@ export class LocalPortalRepository implements PortalRepository {
       projectId,
       userId: input.userId,
       senderRole: 'coordinator',
-      senderName: 'Ophireum Production Desk',
+      senderName: 'Destria Network Production Desk',
       body: `Welcome to workspace ${referenceNumber}. Use this thread to share creative references, ask questions, or provide feedback on milestones.`,
       attachmentIds: [],
       isRead: false,
@@ -1508,7 +1485,7 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'project_update',
       title: `Project Workspace ${referenceNumber} Ready`,
       body: `"${project.title}" has been created. You can now message the production desk and upload briefs.`,
-      linkPath: `/portal/projects/${projectId}`,
+      linkPath: buildProjectDetailRoute(projectId),
     });
 
     await this.addActivity({
@@ -1516,7 +1493,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'project_created',
       title: `Created project ${referenceNumber}`,
       detail: project.title,
-      relatedPath: `/portal/projects/${projectId}`,
+      relatedPath: buildProjectDetailRoute(projectId),
     });
 
     this.persist();
@@ -1580,7 +1557,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'project_message',
       title: `Message posted in ${project.referenceNumber}`,
       detail: input.body.trim().slice(0, 90),
-      relatedPath: `/portal/projects/${project.id}`,
+      relatedPath: buildProjectDetailRoute(project.id),
     });
     this.persist();
     return message;
@@ -1662,7 +1639,7 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'revision_update',
       title: `Revision ${revision.revisionNumber} Submitted`,
       body: `Logged for ${project.referenceNumber} (${project.revisionsUsed}/${project.revisionLimit} revisions used).`,
-      linkPath: `/portal/projects/${project.id}`,
+      linkPath: buildProjectDetailRoute(project.id),
     });
 
     await this.addActivity({
@@ -1670,7 +1647,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'revision_requested',
       title: `Revision ${revision.revisionNumber} requested`,
       detail: `${project.referenceNumber}: ${input.description.trim().slice(0, 90)}`,
-      relatedPath: `/portal/projects/${project.id}`,
+      relatedPath: buildProjectDetailRoute(project.id),
     });
 
     this.persist();
@@ -1738,7 +1715,7 @@ export class LocalPortalRepository implements PortalRepository {
       eventType: 'file_uploaded',
       title: `Uploaded ${record.fileName}`,
       detail: `${(record.sizeBytes / 1024).toFixed(1)} KB · v${record.version}`,
-      relatedPath: record.projectId ? `/portal/projects/${record.projectId}` : '/portal/files',
+      relatedPath: record.projectId ? buildProjectDetailRoute(record.projectId) : ROUTES.PORTAL.FILES,
     });
     this.persist();
     return saved;
@@ -1767,6 +1744,25 @@ export class LocalPortalRepository implements PortalRepository {
     const buf = this.memoryFileBlobs.get(safeStoredName);
     if (!buf) return null;
     return { record, buffer: buf };
+  }
+
+  async updateAttachmentScanStatus(
+    fileId: string,
+    scanStatus: FileScanStatus,
+    quarantineReason?: string
+  ): Promise<ProjectAttachmentRecord | null> {
+    const record = this.state.attachments.find((a) => a.id === fileId);
+    if (!record) return null;
+    record.scanStatus = scanStatus;
+    record.quarantineReason =
+      scanStatus === 'clean'
+        ? undefined
+        : quarantineReason ||
+          (scanStatus === 'flagged'
+            ? 'Flagged by security screening.'
+            : 'Pending security screening.');
+    this.persist();
+    return record;
   }
 
   // ---- Support ----
@@ -1813,14 +1809,14 @@ export class LocalPortalRepository implements PortalRepository {
       type: 'support_reply',
       title: `Support Ticket ${ticket.ticketNumber} Opened`,
       body: `${ticket.category} — Our client support team will review your request shortly.`,
-      linkPath: '/portal/support',
+      linkPath: ROUTES.PORTAL.SUPPORT,
     });
     await this.addActivity({
       userId: input.userId,
       eventType: 'support_ticket_created',
       title: `Opened support ticket ${ticket.ticketNumber}`,
       detail: ticket.subject,
-      relatedPath: '/portal/support',
+      relatedPath: ROUTES.PORTAL.SUPPORT,
     });
     this.persist();
     return ticket;
@@ -1909,564 +1905,5 @@ export class LocalPortalRepository implements PortalRepository {
     this.state.activities.push(record);
     this.persist();
     return record;
-  }
-
-  // ---- Atomic Asia/Manila Payment Reference ----
-  async allocatePaymentReference(date?: Date): Promise<string> {
-    return this.paymentRefAllocator.allocate(date);
-  }
-
-  // ---- Customer MFA ----
-  async getUserMfaState(userId: string): Promise<UserMfaState> {
-    return this.state.userMfa[userId] || { enabled: false };
-  }
-
-  async setUserMfaState(userId: string, state: UserMfaState): Promise<void> {
-    this.state.userMfa[userId] = state;
-    this.persist();
-  }
-
-  // ---- Customer Organization ----
-  async getOrganization(userId: string): Promise<CustomerOrganizationRecord | null> {
-    return this.state.organizations.find((o) => o.ownerUserId === userId) || null;
-  }
-
-  async upsertOrganization(
-    userId: string,
-    input: Partial<Omit<CustomerOrganizationRecord, 'id' | 'ownerUserId' | 'createdAt' | 'updatedAt'>>
-  ): Promise<CustomerOrganizationRecord> {
-    const ts = this.now();
-    let org = this.state.organizations.find((o) => o.ownerUserId === userId);
-    const profile = await this.getProfile(userId);
-    if (!org) {
-      org = {
-        id: crypto.randomUUID(),
-        ownerUserId: userId,
-        legalName: input.legalName?.trim() || profile?.companyName || 'My Organization',
-        tradeName: input.tradeName?.trim() || '',
-        taxId: input.taxId?.trim() || profile?.taxId || '',
-        industry: input.industry?.trim() || '',
-        billingEmail: input.billingEmail?.trim() || profile?.email || '',
-        billingAddress: input.billingAddress?.trim() || '',
-        country: input.country?.trim() || 'Philippines',
-        members: input.members || [
-          {
-            id: crypto.randomUUID(),
-            email: profile?.email || '',
-            role: 'owner',
-            status: 'active',
-            addedAt: ts,
-          },
-        ],
-        createdAt: ts,
-        updatedAt: ts,
-      };
-      this.state.organizations.push(org);
-    } else {
-      if (input.legalName !== undefined) org.legalName = input.legalName.trim();
-      if (input.tradeName !== undefined) org.tradeName = input.tradeName.trim();
-      if (input.taxId !== undefined) org.taxId = input.taxId.trim();
-      if (input.industry !== undefined) org.industry = input.industry.trim();
-      if (input.billingEmail !== undefined) org.billingEmail = input.billingEmail.trim();
-      if (input.billingAddress !== undefined) org.billingAddress = input.billingAddress.trim();
-      if (input.country !== undefined) org.country = input.country.trim();
-      if (Array.isArray(input.members)) org.members = input.members;
-      org.updatedAt = ts;
-    }
-    this.persist();
-    return org;
-  }
-
-  // ---- Promotions ----
-  async listDiscountCodes(includeInactive = false): Promise<DiscountCodeRecord[]> {
-    const now = Date.now();
-    return this.state.discountCodes.filter((d) => {
-      if (includeInactive) return true;
-      if (!d.isActive) return false;
-      if (d.expiresAt && Date.parse(d.expiresAt) < now) return false;
-      return true;
-    });
-  }
-
-  async upsertDiscountCode(record: DiscountCodeRecord): Promise<DiscountCodeRecord> {
-    const cleanCode = record.code.trim().toUpperCase();
-    const normalized: DiscountCodeRecord = { ...record, code: cleanCode };
-    const idx = this.state.discountCodes.findIndex((d) => d.code === cleanCode);
-    if (idx >= 0) this.state.discountCodes[idx] = normalized;
-    else this.state.discountCodes.push(normalized);
-    this.persist();
-    return normalized;
-  }
-
-  // ---- Digital Entitlements & Downloads ----
-  async listDigitalEntitlements(userId: string): Promise<DigitalEntitlementRecord[]> {
-    return this.state.digitalEntitlements
-      .filter((e) => e.userId === userId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  async getDigitalEntitlementById(userId: string, entitlementId: string): Promise<DigitalEntitlementRecord | null> {
-    return this.state.digitalEntitlements.find((e) => e.id === entitlementId && e.userId === userId) || null;
-  }
-
-  async revokeDigitalEntitlement(
-    entitlementId: string,
-    reason: string,
-    actor: string
-  ): Promise<DigitalEntitlementRecord | null> {
-    const ent = this.state.digitalEntitlements.find((e) => e.id === entitlementId);
-    if (!ent) return null;
-    ent.status = 'revoked';
-    await this.addActivity({
-      userId: ent.userId,
-      eventType: 'digital_entitlement_revoked',
-      title: `Digital license revoked (${ent.productName})`,
-      detail: `Revoked by ${actor}: ${reason}`,
-      relatedPath: '/portal/orders',
-    });
-    this.persist();
-    return ent;
-  }
-
-  async recordDigitalDownload(input: {
-    userId: string;
-    entitlementId: string;
-    ipAddress: string;
-    userAgent: string;
-  }): Promise<{ entitlement?: DigitalEntitlementRecord; log?: DigitalDownloadLogRecord; error?: string }> {
-    const ent = this.state.digitalEntitlements.find(
-      (e) => e.id === input.entitlementId && e.userId === input.userId
-    );
-    if (!ent) return { error: 'Digital entitlement not found.' };
-    if (ent.status !== 'active') return { error: `Entitlement is ${ent.status} and cannot be downloaded.` };
-    if (ent.expiresAt && Date.parse(ent.expiresAt) < Date.now()) {
-      ent.status = 'expired';
-      this.persist();
-      return { error: 'Digital entitlement license has expired.' };
-    }
-    if (ent.downloadCount >= ent.maxDownloads) {
-      return { error: `Maximum download limit (${ent.maxDownloads}) reached for this entitlement.` };
-    }
-    ent.downloadCount += 1;
-    const log: DigitalDownloadLogRecord = {
-      id: crypto.randomUUID(),
-      entitlementId: ent.id,
-      userId: input.userId,
-      ipAddress: input.ipAddress,
-      userAgent: input.userAgent,
-      downloadedAt: this.now(),
-    };
-    this.state.digitalDownloadLogs.push(log);
-    this.persist();
-    return { entitlement: ent, log };
-  }
-
-  async listDigitalDownloadLogs(userId: string): Promise<DigitalDownloadLogRecord[]> {
-    return this.state.digitalDownloadLogs
-      .filter((l) => l.userId === userId)
-      .sort((a, b) => b.downloadedAt.localeCompare(a.downloadedAt));
-  }
-
-  // ---- Consents & Personal Data Export ----
-  async recordConsent(input: Omit<PortalConsentRecord, 'id' | 'recordedAt'>): Promise<PortalConsentRecord> {
-    const record: PortalConsentRecord = {
-      ...input,
-      id: crypto.randomUUID(),
-      recordedAt: this.now(),
-    };
-    this.state.consents.push(record);
-    this.persist();
-    return record;
-  }
-
-  async listConsents(userId: string): Promise<PortalConsentRecord[]> {
-    return this.state.consents
-      .filter((c) => c.userId === userId)
-      .sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
-  }
-
-  async exportUserPersonalData(userId: string): Promise<Record<string, unknown>> {
-    const user = await this.findUserById(userId);
-    const safeUser = user
-      ? {
-          id: user.id,
-          email: user.email,
-          emailVerified: user.emailVerified,
-          accountStatus: user.accountStatus,
-          createdAt: user.createdAt,
-        }
-      : null;
-    return {
-      exportedAt: this.now(),
-      complianceFramework: 'Republic Act No. 10173 (Philippine Data Privacy Act) & GDPR Data Portability',
-      account: safeUser,
-      profile: await this.getProfile(userId),
-      organization: await this.getOrganization(userId),
-      addresses: await this.listAddresses(userId),
-      orders: await this.listOrders(userId),
-      payments: await this.listPayments(userId),
-      invoices: await this.listInvoices(userId),
-      subscriptions: await this.listSubscriptions(userId),
-      digitalEntitlements: await this.listDigitalEntitlements(userId),
-      projects: await this.listProjects(userId),
-      supportTickets: await this.listSupportTickets(userId),
-      consents: await this.listConsents(userId),
-      activities: await this.listActivities(userId, 200),
-    };
-  }
-
-  // ---- Admin Command Center & BI Operations ----
-  async adminListUsers(): Promise<Array<{ user: Omit<PortalUserRecord, 'passwordHash'>; profile: PortalProfileRecord | null }>> {
-    return this.state.users.map((u) => {
-      const { passwordHash: _pw, verificationTokenHash: _vt, resetTokenHash: _rt, pendingEmailTokenHash: _pt, ...safe } = u;
-      return {
-        user: safe,
-        profile: this.state.profiles.find((p) => p.userId === u.id) || null,
-      };
-    });
-  }
-
-  async adminListOrders(): Promise<OrderRecord[]> {
-    return [...this.state.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  async adminListPayments(): Promise<PaymentRecord[]> {
-    return [...this.state.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  async adminListInvoices(): Promise<InvoiceRecord[]> {
-    return [...this.state.invoices].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
-  }
-
-  async adminListSubscriptions(): Promise<SubscriptionRecord[]> {
-    return [...this.state.subscriptions].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  async adminListProjects(): Promise<ProjectRecord[]> {
-    return [...this.state.projects].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }
-
-  async adminListSupportTickets(): Promise<SupportTicketRecord[]> {
-    return [...this.state.supportTickets].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }
-
-  async adminListRefunds(): Promise<PaymentRefundRecord[]> {
-    return [...this.state.refunds].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
-
-  async adminUpdateOrderStatus(
-    orderId: string,
-    status: OrderStatus,
-    actor: string,
-    note: string
-  ): Promise<OrderRecord | null> {
-    const order = this.state.orders.find((o) => o.id === orderId);
-    if (!order) return null;
-    const ts = this.now();
-    order.fulfillmentStatus = status;
-    order.timeline.push({
-      status,
-      label: `Updated by ${actor}`,
-      note: note.trim() || `Status transitioned to ${status}`,
-      timestamp: ts,
-    });
-    order.updatedAt = ts;
-    await this.addNotification({
-      userId: order.userId,
-      type: 'order_created',
-      title: `Order ${order.orderNumber} Status Updated`,
-      body: `Status is now ${status.replace(/_/g, ' ')}. ${note.trim()}`,
-      linkPath: `/portal/orders/${order.id}`,
-    });
-    this.persist();
-    return order;
-  }
-
-  async adminUpdateProjectStage(
-    projectId: string,
-    stage: ProjectStage,
-    actor: string,
-    note: string
-  ): Promise<ProjectRecord | null> {
-    const project = this.state.projects.find((p) => p.id === projectId);
-    if (!project) return null;
-    const ts = this.now();
-    const stageIdx = DEFAULT_MILESTONE_STAGES.findIndex((s) => s.stageKey === stage);
-    project.currentStage = stage;
-    if (stageIdx >= 0) {
-      project.progressPercent = Math.round(((stageIdx + 1) / DEFAULT_MILESTONE_STAGES.length) * 100);
-      for (const m of this.state.milestones) {
-        if (m.projectId !== projectId) continue;
-        const mIdx = DEFAULT_MILESTONE_STAGES.findIndex((s) => s.stageKey === m.stageKey);
-        if (mIdx < stageIdx) {
-          m.status = 'completed';
-          if (!m.completedAt) m.completedAt = ts;
-        } else if (mIdx === stageIdx) {
-          m.status = stage === 'project_completed' ? 'completed' : 'in_progress';
-          if (stage === 'project_completed') m.completedAt = ts;
-        } else {
-          m.status = 'pending';
-        }
-      }
-    }
-    project.approvalHistory.push({
-      action: `stage_${stage}`,
-      actor,
-      note: note.trim() || `Advanced to ${stage}`,
-      timestamp: ts,
-    });
-    project.updatedAt = ts;
-    await this.addNotification({
-      userId: project.userId,
-      type: 'project_update',
-      title: `Project ${project.referenceNumber} Updated`,
-      body: `Stage moved to ${stage.replace(/_/g, ' ')}. ${note.trim()}`,
-      linkPath: `/portal/projects/${project.id}`,
-    });
-    this.persist();
-    return project;
-  }
-
-  async adminReplySupportTicket(
-    ticketId: string,
-    senderName: string,
-    body: string,
-    nextStatus: SupportTicketStatus = 'waiting_for_client'
-  ): Promise<SupportTicketRecord | null> {
-    const ticket = this.state.supportTickets.find((t) => t.id === ticketId);
-    if (!ticket) return null;
-    const ts = this.now();
-    ticket.messages.push({
-      id: crypto.randomUUID(),
-      ticketId,
-      senderRole: 'support',
-      senderName,
-      body: body.trim(),
-      attachmentIds: [],
-      createdAt: ts,
-    });
-    ticket.status = nextStatus;
-    ticket.updatedAt = ts;
-    await this.addNotification({
-      userId: ticket.userId,
-      type: 'support_reply',
-      title: `Support Reply on ${ticket.ticketNumber}`,
-      body: body.trim().slice(0, 140),
-      linkPath: '/portal/support',
-    });
-    this.persist();
-    return ticket;
-  }
-
-  async adminRequestRefund(input: {
-    paymentId: string;
-    amountMinor: number;
-    reason: string;
-    requestedBy: string;
-  }): Promise<PaymentRefundRecord | null> {
-    const payment = this.state.payments.find((p) => p.id === input.paymentId);
-    if (!payment || !['paid', 'partially_refunded'].includes(payment.status)) return null;
-    if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0 || input.amountMinor + payment.refundedMinor > payment.amountMinor) {
-      return null;
-    }
-    const ts = this.now();
-    const record: PaymentRefundRecord = {
-      id: crypto.randomUUID(),
-      paymentId: payment.id,
-      orderId: payment.orderId,
-      orderNumber: payment.orderNumber,
-      amountMinor: input.amountMinor,
-      currency: payment.currency,
-      reason: input.reason.trim(),
-      status: 'pending_approval',
-      requestedBy: input.requestedBy,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-    this.state.refunds.push(record);
-    this.persist();
-    return record;
-  }
-
-  async adminDecideRefund(
-    refundId: string,
-    decision: 'approved' | 'rejected' | 'processed',
-    actor: string
-  ): Promise<PaymentRefundRecord | null> {
-    const refund = this.state.refunds.find((r) => r.id === refundId);
-    if (!refund) return null;
-    if (refund.status === 'processed' || refund.status === 'rejected') {
-      return refund;
-    }
-    const ts = this.now();
-    refund.status = decision;
-    refund.approvedBy = actor;
-    refund.updatedAt = ts;
-    if (decision === 'processed') {
-      const payment = this.state.payments.find((p) => p.id === refund.paymentId);
-      const order = this.state.orders.find((o) => o.id === refund.orderId);
-      const invoice = this.state.invoices.find((i) => i.orderId === refund.orderId);
-      if (payment) {
-        payment.refundedMinor = Math.min(payment.amountMinor, payment.refundedMinor + refund.amountMinor);
-        payment.status = payment.refundedMinor >= payment.amountMinor ? 'refunded' : 'partially_refunded';
-        payment.updatedAt = ts;
-      }
-      if (order && payment) {
-        order.paymentStatus = payment.status;
-        if (payment.status === 'refunded') {
-          order.fulfillmentStatus = 'cancelled';
-          for (const ent of this.state.digitalEntitlements) {
-            if (ent.orderId === order.id) ent.status = 'revoked';
-          }
-        }
-        order.timeline.push({
-          status: order.fulfillmentStatus,
-          label: payment.status === 'refunded' ? 'Full Refund Processed' : 'Partial Refund Processed',
-          note: `Refund of ${(refund.amountMinor / 100).toFixed(2)} ${refund.currency} processed by ${actor}. Reason: ${refund.reason}`,
-          timestamp: ts,
-        });
-        order.updatedAt = ts;
-      }
-      if (invoice && payment) {
-        invoice.paymentStatus = payment.status;
-      }
-    }
-    this.persist();
-    return refund;
-  }
-
-  async adminCreateDeliverable(input: {
-    projectId: string;
-    title: string;
-    description: string;
-    fileId: string;
-    actor: string;
-  }): Promise<ProjectDeliverableRecord | null> {
-    const project = this.state.projects.find((p) => p.id === input.projectId);
-    if (!project) return null;
-    const ts = this.now();
-    const existingCount = this.state.deliverables.filter((d) => d.projectId === input.projectId).length;
-    const deliverable: ProjectDeliverableRecord = {
-      id: crypto.randomUUID(),
-      projectId: project.id,
-      userId: project.userId,
-      title: input.title.trim(),
-      description: input.description.trim(),
-      fileId: input.fileId,
-      version: existingCount + 1,
-      status: 'awaiting_review',
-      createdAt: ts,
-    };
-    this.state.deliverables.push(deliverable);
-    project.currentStage = 'client_review';
-    project.progressPercent = 60;
-    project.approvalHistory.push({
-      action: `Deliverable uploaded: ${deliverable.title} (v${deliverable.version})`,
-      actor: input.actor,
-      note: deliverable.description || 'Submitted for client review',
-      timestamp: ts,
-    });
-    project.updatedAt = ts;
-    await this.addNotification({
-      userId: project.userId,
-      type: 'deliverable_uploaded',
-      title: `New Deliverable Ready — ${project.referenceNumber}`,
-      body: `${deliverable.title} (v${deliverable.version}) is ready for your review.`,
-      linkPath: `/portal/projects/${project.id}`,
-    });
-    this.persist();
-    return deliverable;
-  }
-
-  async adminGetProjectDetail(projectId: string) {
-    const project = this.state.projects.find((p) => p.id === projectId);
-    if (!project) return null;
-    return {
-      project,
-      milestones: this.state.milestones
-        .filter((m) => m.projectId === projectId)
-        .sort((a, b) => a.sortOrder - b.sortOrder),
-      messages: this.state.projectMessages
-        .filter((m) => m.projectId === projectId)
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-      attachments: this.state.attachments
-        .filter((a) => a.projectId === projectId)
-        .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt)),
-      deliverables: this.state.deliverables
-        .filter((d) => d.projectId === projectId)
-        .sort((a, b) => b.version - a.version),
-      revisions: this.state.revisions
-        .filter((r) => r.projectId === projectId)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    };
-  }
-
-  async adminAssignProject(input: {
-    projectId: string;
-    assignedCoordinator: string;
-    assignedTeam: string;
-    actor: string;
-    note?: string;
-  }): Promise<ProjectRecord | null> {
-    const project = this.state.projects.find((p) => p.id === input.projectId);
-    if (!project) return null;
-    const ts = this.now();
-    project.assignedCoordinator = input.assignedCoordinator.trim();
-    project.assignedTeam = input.assignedTeam.trim();
-    project.approvalHistory.push({
-      action: 'production_assigned',
-      actor: input.actor,
-      note:
-        input.note?.trim() ||
-        `Assigned to ${project.assignedCoordinator} (${project.assignedTeam})`,
-      timestamp: ts,
-    });
-    project.updatedAt = ts;
-    await this.addNotification({
-      userId: project.userId,
-      type: 'project_update',
-      title: `Production Team Assigned — ${project.referenceNumber}`,
-      body: `${project.assignedCoordinator} (${project.assignedTeam}) is now assigned to your project.`,
-      linkPath: `/portal/projects/${project.id}`,
-    });
-    this.persist();
-    return project;
-  }
-
-  async adminUpdateRevisionStatus(input: {
-    projectId: string;
-    revisionId: string;
-    status: RevisionRequestRecord['status'];
-    teamResponse?: string;
-    actor: string;
-  }): Promise<RevisionRequestRecord | null> {
-    const project = this.state.projects.find((p) => p.id === input.projectId);
-    if (!project) return null;
-    const revision = this.state.revisions.find(
-      (r) => r.id === input.revisionId && r.projectId === input.projectId
-    );
-    if (!revision) return null;
-    const ts = this.now();
-    revision.status = input.status;
-    if (input.teamResponse !== undefined) {
-      revision.teamResponse = input.teamResponse.trim();
-    }
-    revision.updatedAt = ts;
-    project.approvalHistory.push({
-      action: `revision_${input.status}`,
-      actor: input.actor,
-      note: input.teamResponse?.trim() || `Revision ${revision.revisionNumber} marked ${input.status}`,
-      timestamp: ts,
-    });
-    project.updatedAt = ts;
-    await this.addNotification({
-      userId: project.userId,
-      type: 'project_update',
-      title: `Revision ${revision.revisionNumber} Updated`,
-      body: `Status changed to ${input.status.replace(/_/g, ' ')}. ${revision.teamResponse || ''}`.trim(),
-      linkPath: `/portal/projects/${project.id}`,
-    });
-    this.persist();
-    return revision;
   }
 }

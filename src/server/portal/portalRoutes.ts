@@ -3,18 +3,59 @@ import express, { NextFunction, Request, Response, Router } from 'express';
 import {
   OrderStatus,
   PaymentProviderId,
+  PortalCurrency,
   PortalRepository,
   PortalUserRecord,
+  ProductRecord,
   SupportTicketCategory,
   USD_TO_PHP_REFERENCE_RATE,
   formatMinorMoney,
   usdToPhpMinor,
 } from './types';
 import { PaymentGatewayRegistry } from './payments/paymentAdapters';
-import { recordPaymentReconciliationException } from './payments/financialGovernance';
-import { TransactionalEmailService } from '../services/emailService';
 import { logStructured } from '../logger';
-import type { AiWorkforceCommandCenterService } from '../ai/commandCenterService';
+import {
+  corporateIdentity,
+  COMMERCIAL_ENGAGEMENT_STATEMENT,
+  CORPORATE_SERVICE_STATEMENT,
+} from '../../data/companyConfig';
+import {
+  classifyCommercialPolicyIntent,
+  enforceCommercialPolicyOnOutput,
+} from '../aiCommercialPolicy';
+import { ROUTES, buildCanonicalPublicUrl, buildOrderDetailRoute } from '../../config/routes';
+import type { TransactionalEmailService } from '../services/emailService';
+import type { FrontDeskStore } from '../frontDeskStore';
+import { FrontDeskPersistenceUnavailableError } from '../frontDeskRepository';
+
+function sanitizeProductForPublicCatalog(product: ProductRecord) {
+  return {
+    ...product,
+    engagementLabel: 'Customized Enterprise Solution',
+    assessmentBasis: 'Subject to Formal Assessment',
+    proposalRequired: true,
+    packages: product.packages.map((pkg) => ({
+      id: pkg.id,
+      productId: pkg.productId,
+      name: pkg.name,
+      tierCode: pkg.tierCode,
+      isCustomQuote: true,
+      engagementLabel: 'Customized Enterprise Solution',
+      assessmentBasis: 'Subject to Formal Assessment',
+      proposalRequired: true,
+      billingType: pkg.billingType,
+      creditsIncluded: pkg.creditsIncluded,
+      turnaroundLabel: pkg.turnaroundLabel,
+      validityDays: pkg.validityDays,
+      revisionLimit: pkg.revisionLimit,
+      usageLimits: pkg.usageLimits,
+      deliveryConditions: pkg.deliveryConditions,
+      supportLevel: pkg.supportLevel,
+      features: pkg.features,
+      isPopular: pkg.isPopular,
+    })),
+  };
+}
 
 export interface PortalAuthenticatedRequest extends Request {
   portalUser?: PortalUserRecord;
@@ -73,6 +114,90 @@ const PAYMENT_PROVIDERS: PaymentProviderId[] = [
 ];
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB per file in JSON base64 payload
+
+/**
+ * Server-side magic-byte signature verification.
+ * Rejects spoofed executables/scripts (PE MZ, ELF, Mach-O, shebang, PHP/HTML script tags)
+ * and verifies file content headers match the declared extension.
+ */
+export function validateUploadedFileSignature(
+  ext: string,
+  buffer: Buffer
+): { ok: true } | { ok: false; reason: string } {
+  if (buffer.length < 4) {
+    return { ok: false, reason: 'Uploaded file is too small or corrupted.' };
+  }
+
+  // Reject executable & script payloads regardless of extension
+  const startsWithMz = buffer[0] === 0x4d && buffer[1] === 0x5a; // Windows PE/EXE/DLL
+  const startsWithElf =
+    buffer[0] === 0x7f && buffer[1] === 0x45 && buffer[2] === 0x4c && buffer[3] === 0x46; // Linux ELF
+  const startsWithShebang = buffer[0] === 0x23 && buffer[1] === 0x21; // #! script
+  const headText = buffer.subarray(0, Math.min(buffer.length, 256)).toString('utf8').trimStart().toLowerCase();
+  const containsDangerousMarkup =
+    headText.startsWith('<!doctype html') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('<?php') ||
+    headText.startsWith('<svg');
+
+  if (startsWithMz || startsWithElf || startsWithShebang || containsDangerousMarkup) {
+    return {
+      ok: false,
+      reason: 'File rejected: executable binary or active script content is prohibited.',
+    };
+  }
+
+  switch (ext) {
+    case 'pdf':
+      if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') return { ok: true };
+      return { ok: false, reason: 'File signature does not match PDF format (%PDF-).' };
+    case 'png':
+      if (
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+      ) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'File signature does not match PNG format.' };
+    case 'jpg':
+    case 'jpeg':
+      if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return { ok: true };
+      return { ok: false, reason: 'File signature does not match JPEG format.' };
+    case 'webp':
+      if (
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      ) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'File signature does not match WEBP format.' };
+    case 'zip':
+    case 'docx':
+    case 'xlsx':
+    case 'pptx':
+      if (buffer[0] === 0x50 && buffer[1] === 0x4b && (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07)) {
+        return { ok: true };
+      }
+      return { ok: false, reason: `File signature does not match OOXML/ZIP archive format (.${ext}).` };
+    case 'mp4':
+    case 'mov':
+      if (buffer.length >= 8 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+        return { ok: true };
+      }
+      return { ok: false, reason: `File signature does not match ISO media container (.${ext}).` };
+    default:
+      return { ok: false, reason: `Unsupported file extension (.${ext}).` };
+  }
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -144,7 +269,7 @@ function setPortalSessionCookie(res: Response, rawToken: string): void {
   const attributes = [
     `${PORTAL_SESSION_COOKIE}=${encodeURIComponent(rawToken)}`,
     'HttpOnly',
-    'Path=/api',
+    'Path=/api/portal',
     'SameSite=None',
     'Secure',
     'Partitioned',
@@ -157,7 +282,7 @@ function clearPortalSessionCookie(res: Response): void {
   const attributes = [
     `${PORTAL_SESSION_COOKIE}=`,
     'HttpOnly',
-    'Path=/api',
+    'Path=/api/portal',
     'SameSite=None',
     'Secure',
     'Partitioned',
@@ -171,12 +296,28 @@ export function createPortalRouter(options: {
   paymentRegistry?: PaymentGatewayRegistry;
   signingSecret?: string;
   emailService?: TransactionalEmailService;
-  commandCenterService?: AiWorkforceCommandCenterService;
+  frontDeskStore?: FrontDeskStore;
 }): Router {
   const router = Router();
   const repo = options.repo;
   const emailService = options.emailService;
+  const frontDeskStore = options.frontDeskStore;
   const paymentRegistry = options.paymentRegistry || new PaymentGatewayRegistry();
+
+  // Fail closed when durable production persistence is unconfigured
+  router.use((_req: Request, res: Response, next: NextFunction) => {
+    if (repo.mode === 'unconfigured') {
+      res.status(503).json({
+        success: false,
+        code: 'DATABASE_UNAVAILABLE',
+        error:
+          'Client Portal durable persistence is not configured on this server. Production in-memory fallback is disabled.',
+      });
+      return;
+    }
+    next();
+  });
+
   const configuredSigningSecret = (
     options.signingSecret ||
     process.env.PORTAL_SIGNING_SECRET ||
@@ -194,7 +335,6 @@ export function createPortalRouter(options: {
 
   const isDevHelperEnabled = !isProd;
   const authLimiter = new BoundedRateLimiter(15 * 60 * 1000, 30);
-  const resendVerificationLimiter = new BoundedRateLimiter(15 * 60 * 1000, 5);
   const writeLimiter = new BoundedRateLimiter(15 * 60 * 1000, 120);
 
   function signDownloadUrlToken(fileId: string, userId: string, expUnix: number): string {
@@ -280,15 +420,8 @@ export function createPortalRouter(options: {
       return;
     }
     const user = await repo.findUserById(session.userId);
-    if (!user || user.accountStatus === 'closed' || user.accountStatus === 'suspended') {
-      res.status(403).json({
-        success: false,
-        code: user?.accountStatus === 'suspended' ? 'ACCOUNT_SUSPENDED' : 'ACCOUNT_INACTIVE',
-        error:
-          user?.accountStatus === 'suspended'
-            ? 'This client account is currently suspended. Contact Ophireum support.'
-            : 'This client account is no longer active.',
-      });
+    if (!user || user.accountStatus === 'closed') {
+      res.status(403).json({ success: false, code: 'ACCOUNT_INACTIVE', error: 'This client account is no longer active.' });
       return;
     }
     req.portalUser = user;
@@ -447,35 +580,21 @@ export function createPortalRouter(options: {
     });
 
     setPortalSessionCookie(res, rawSessionToken);
-    let emailDispatchStatus: 'provider_accepted' | 'queued' | 'unconfigured' | 'failed' = 'unconfigured';
-    if (emailService) {
-      const dispatch = await emailService
-        .enqueueAndSendRegistrationVerificationEmail({
-          userId: user.id,
-          email: user.email,
-          fullName: `${firstName} ${lastName}`.trim() || firstName,
-          verificationToken,
-        })
-        .catch(() => null);
-      const status = typeof dispatch === 'string' ? dispatch : (dispatch as any)?.status;
-      if (status === 'sent' || status === 'provider_accepted' || status === 'delivered') {
-        emailDispatchStatus = 'provider_accepted';
-      } else if (status === 'pending' || status === 'retry_scheduled' || status === 'queued') {
-        emailDispatchStatus = 'queued';
-      } else if (status === 'unconfigured' || status === 'skipped_unconfigured') {
-        emailDispatchStatus = 'unconfigured';
-      } else {
-        emailDispatchStatus = 'failed';
-      }
-    }
-    logStructured('info', 'portal_client_registered', { userId: user.id, mode: repo.mode, emailDispatchStatus });
 
-    const verificationNotice =
-      emailDispatchStatus === 'provider_accepted'
-        ? 'Account created. A verification email has been accepted by our mail provider for delivery to your inbox.'
-        : emailDispatchStatus === 'queued'
-        ? 'Account created. Your verification email is queued for delivery.'
-        : 'Account created. Automated email delivery is currently unavailable on this server; contact contact@ophireummultimedia.com or use your verification code once email delivery is active.';
+    const emailDispatch = emailService
+      ? await emailService.sendPortalVerificationEmail({
+          to: user.email,
+          fullName: profile.fullName || firstName,
+          verificationToken,
+          correlationId: (req as any).correlationId,
+        })
+      : { deliveryStatus: 'unconfigured' as const, provider: 'resend' };
+
+    logStructured('info', 'portal_client_registered', {
+      userId: user.id,
+      mode: repo.mode,
+      emailDeliveryStatus: emailDispatch.deliveryStatus,
+    });
 
     res.status(201).json({
       success: true,
@@ -487,8 +606,11 @@ export function createPortalRouter(options: {
         accountStatus: user.accountStatus,
       },
       profile,
-      emailDispatchStatus,
-      verificationNotice,
+      emailDelivery: emailDispatch,
+      verificationNotice:
+        emailDispatch.deliveryStatus === 'provider_accepted'
+          ? 'Account created. Verification email has been accepted by our mail provider for delivery.'
+          : 'Account created. Transactional email delivery is currently unconfigured or deferred; please use the verification screen or contact support.',
       ...(isDevHelperEnabled ? { devVerificationToken: verificationToken } : {}),
     });
   });
@@ -512,14 +634,8 @@ export function createPortalRouter(options: {
       res.status(401).json({ success: false, error: 'Invalid email address or password.' });
       return;
     }
-    if (user.accountStatus === 'closed' || user.accountStatus === 'suspended') {
-      res.status(403).json({
-        success: false,
-        error:
-          user.accountStatus === 'suspended'
-            ? 'This account is suspended. Please contact support for assistance.'
-            : 'This account has been closed.',
-      });
+    if (user.accountStatus === 'closed') {
+      res.status(403).json({ success: false, error: 'This account has been closed.' });
       return;
     }
 
@@ -548,11 +664,6 @@ export function createPortalRouter(options: {
   });
 
   router.post('/auth/verify-email', async (req: Request, res: Response) => {
-    const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`verify:${ip}`)) {
-      res.status(429).json({ success: false, error: 'Too many verification attempts. Please try again later.' });
-      return;
-    }
     const token = sanitizeText(req.body?.token, 200);
     if (!token) {
       res.status(400).json({ success: false, error: 'Verification token is required.' });
@@ -572,54 +683,30 @@ export function createPortalRouter(options: {
 
   router.post('/auth/resend-verification', requirePortalClient, async (req: PortalAuthenticatedRequest, res: Response) => {
     const user = req.portalUser!;
-    const ip = req.ip || 'unknown';
-    if (!resendVerificationLimiter.allow(`resend:${user.id}:${ip}`)) {
-      res.status(429).json({
-        success: false,
-        code: 'RATE_LIMITED',
-        error: 'Too many verification resend requests. Please wait 15 minutes before requesting another code.',
-      });
-      return;
-    }
     if (user.emailVerified) {
-      res.status(200).json({ success: true, emailDispatchStatus: 'already_verified', message: 'Your email address is already verified.' });
+      res.status(200).json({ success: true, message: 'Your email address is already verified.' });
       return;
     }
     const token = crypto.randomBytes(24).toString('hex');
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     await repo.setVerificationToken(user.id, sha256Hex(token), expiresAt);
-    let emailDispatchStatus: 'provider_accepted' | 'queued' | 'unconfigured' | 'failed' = 'unconfigured';
-    if (emailService) {
-      const prof = await repo.getProfile(user.id).catch(() => null);
-      const dispatch = await emailService
-        .enqueueAndSendRegistrationVerificationEmail({
-          userId: user.id,
-          email: user.email,
-          fullName: prof ? `${prof.firstName} ${prof.lastName}`.trim() : user.email,
+    const profile = await repo.getProfile(user.id);
+    const emailDispatch = emailService
+      ? await emailService.sendPortalVerificationEmail({
+          to: user.email,
+          fullName: profile?.fullName || user.email.split('@')[0],
           verificationToken: token,
+          correlationId: (req as any).correlationId,
         })
-        .catch(() => null);
-      const status = typeof dispatch === 'string' ? dispatch : (dispatch as any)?.status;
-      if (status === 'sent' || status === 'provider_accepted' || status === 'delivered') {
-        emailDispatchStatus = 'provider_accepted';
-      } else if (status === 'pending' || status === 'retry_scheduled' || status === 'queued') {
-        emailDispatchStatus = 'queued';
-      } else if (status === 'unconfigured' || status === 'skipped_unconfigured') {
-        emailDispatchStatus = 'unconfigured';
-      } else {
-        emailDispatchStatus = 'failed';
-      }
-    }
-    const message =
-      emailDispatchStatus === 'provider_accepted'
-        ? 'A new verification email has been accepted by our mail provider for delivery.'
-        : emailDispatchStatus === 'queued'
-        ? 'A new verification email has been queued for delivery.'
-        : 'A new verification code was issued, but external email delivery is currently unavailable on this server.';
+      : { deliveryStatus: 'unconfigured' as const, provider: 'resend' };
+
     res.status(200).json({
       success: true,
-      emailDispatchStatus,
-      message,
+      emailDelivery: emailDispatch,
+      message:
+        emailDispatch.deliveryStatus === 'provider_accepted'
+          ? 'A new verification email has been accepted for delivery.'
+          : 'A new verification code was generated, but transactional email delivery is currently unavailable on this server.',
       ...(isDevHelperEnabled ? { devVerificationToken: token } : {}),
     });
   });
@@ -637,52 +724,44 @@ export function createPortalRouter(options: {
     }
     const user = await repo.findUserByEmail(email);
     let devResetToken: string | undefined;
-    let emailDispatchStatus: 'provider_accepted' | 'queued' | 'unconfigured' | 'failed' = emailService?.isConfigured()
-      ? 'provider_accepted'
-      : 'unconfigured';
+    let deliveryStatus:
+      | 'request_accepted'
+      | 'provider_accepted'
+      | 'failed'
+      | 'unconfigured' = 'request_accepted';
     if (user) {
       const token = crypto.randomBytes(24).toString('hex');
       const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
       await repo.setResetToken(user.id, sha256Hex(token), expiresAt);
       devResetToken = token;
+      const profile = await repo.getProfile(user.id);
       if (emailService) {
-        const dispatch = await emailService
-          .enqueueAndSendPasswordResetEmail({
-            userId: user.id,
-            email: user.email,
-            resetToken: token,
-          })
-          .catch(() => null);
-        const status = typeof dispatch === 'string' ? dispatch : (dispatch as any)?.status;
-        if (status === 'sent' || status === 'provider_accepted' || status === 'delivered') {
-          emailDispatchStatus = 'provider_accepted';
-        } else if (status === 'pending' || status === 'retry_scheduled' || status === 'queued') {
-          emailDispatchStatus = 'queued';
-        } else if (status === 'unconfigured' || status === 'skipped_unconfigured') {
-          emailDispatchStatus = 'unconfigured';
-        } else {
-          emailDispatchStatus = 'failed';
-        }
+        const dispatch = await emailService.sendPortalPasswordRecoveryEmail({
+          to: user.email,
+          fullName: profile?.fullName || user.email.split('@')[0],
+          resetToken: token,
+          correlationId: (req as any).correlationId,
+        });
+        deliveryStatus =
+          dispatch.deliveryStatus === 'provider_accepted' ||
+          dispatch.deliveryStatus === 'failed' ||
+          dispatch.deliveryStatus === 'unconfigured'
+            ? dispatch.deliveryStatus
+            : 'request_accepted';
+      } else {
+        deliveryStatus = 'unconfigured';
       }
     }
-    // Uniform non-enumerating response with honest email transport state
+    // Uniform anti-enumeration response regardless of whether account exists
     res.status(200).json({
       success: true,
-      emailDispatchStatus,
-      message:
-        emailDispatchStatus === 'provider_accepted' || emailDispatchStatus === 'queued'
-          ? 'If an account matches that email, password recovery instructions have been queued for delivery.'
-          : 'Recovery request recorded. Automated email delivery is currently unavailable on this server; contact contact@ophireummultimedia.com if you need assistance.',
+      deliveryState: isProd ? 'request_accepted' : deliveryStatus,
+      message: 'If an account matches that email, password recovery instructions have been issued.',
       ...(isDevHelperEnabled && devResetToken ? { devResetToken } : {}),
     });
   });
 
   router.post('/auth/reset-password', async (req: Request, res: Response) => {
-    const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`reset:${ip}`)) {
-      res.status(429).json({ success: false, error: 'Too many password reset attempts. Please try again later.' });
-      return;
-    }
     const token = sanitizeText(req.body?.token, 200);
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
     if (!token || newPassword.length < 8 || newPassword.length > 128) {
@@ -693,6 +772,17 @@ export function createPortalRouter(options: {
     if (!user) {
       res.status(400).json({ success: false, error: 'Reset token is invalid or has expired.' });
       return;
+    }
+    if (emailService) {
+      const profile = await repo.getProfile(user.id);
+      await emailService.sendPortalSecurityAlertEmail({
+        to: user.email,
+        fullName: profile?.fullName || user.email.split('@')[0],
+        eventTitle: 'Your Client Portal Password Was Reset',
+        eventDetails:
+          'Your DESTRIA TECH INC Client Portal password was reset via a single-use recovery token and all prior active sessions were revoked.',
+        correlationId: (req as any).correlationId,
+      });
     }
     res.status(200).json({ success: true, message: 'Password updated. All previous sessions have been revoked. Please sign in.' });
   });
@@ -760,15 +850,7 @@ export function createPortalRouter(options: {
       return;
     }
 
-    const rawBody = (req as Request & { rawBody?: string }).rawBody;
-    if (typeof rawBody !== 'string' || rawBody.length === 0) {
-      res.status(400).json({
-        success: false,
-        code: 'RAW_BODY_REQUIRED',
-        error: 'Webhook signature verification requires the exact raw HTTP request body. Reconstructed JSON is prohibited.',
-      });
-      return;
-    }
+    const rawBody = typeof (req as any).rawBody === 'string' ? (req as any).rawBody : JSON.stringify(req.body || {});
     const verified = adapter.verifyWebhook(req.headers, rawBody, (req.body || {}) as Record<string, unknown>);
     if (!verified.verified || !verified.providerEventId || !verified.orderId || !verified.amountMinor || !verified.currency || !verified.status) {
       res.status(401).json({ success: false, error: verified.error || 'Webhook verification failed.' });
@@ -792,61 +874,15 @@ export function createPortalRouter(options: {
           status: verified.status,
         },
       });
-      if (!outcome.deduplicated && !outcome.order) {
-        const reason = `Verified ${provider} webhook ${verified.providerEventId} referenced unknown order "${verified.orderId}". Queued for finance reconciliation.`;
-        recordPaymentReconciliationException({
-          provider,
-          providerEventId: verified.providerEventId,
-          providerTransactionId: verified.providerTransactionId || verified.providerEventId,
-          orderIdClaimed: verified.orderId,
-          amountMinor: verified.amountMinor,
-          currency: verified.currency,
-          mismatchReason: reason,
-        });
-        res.status(422).json({
-          success: false,
-          code: 'PAYMENT_RECONCILIATION_MISMATCH',
-          error: reason,
-        });
-        return;
-      }
-      if (
-        emailService &&
-        !outcome.deduplicated &&
-        verified.status === 'paid' &&
-        outcome.order &&
-        outcome.ophireumPaymentReference
-      ) {
-        await emailService
-          .enqueueAndSendPaymentReceiptEmail({
-            paymentReference: outcome.ophireumPaymentReference,
-            orderNumber: outcome.order.orderNumber,
-            recipientEmail: outcome.order.billingDetails.email,
-            currency: outcome.order.currency,
-            amountMinor: outcome.order.totalMinor,
-          })
-          .catch(() => undefined);
-      }
       res.status(200).json({
         success: true,
         deduplicated: outcome.deduplicated,
         orderNumber: outcome.order?.orderNumber,
-        ophireumPaymentReference: outcome.ophireumPaymentReference,
         creditsAllocated: outcome.creditsAllocated,
         projectReference: outcome.projectCreated?.referenceNumber,
       });
     } catch (err: any) {
-      const reason = err?.message || 'Webhook reconciliation error';
-      recordPaymentReconciliationException({
-        provider,
-        providerEventId: verified.providerEventId,
-        providerTransactionId: verified.providerTransactionId || verified.providerEventId,
-        orderIdClaimed: verified.orderId,
-        amountMinor: verified.amountMinor,
-        currency: verified.currency,
-        mismatchReason: reason,
-      });
-      res.status(422).json({ success: false, code: 'PAYMENT_RECONCILIATION_MISMATCH', error: reason });
+      res.status(422).json({ success: false, error: err?.message || 'Webhook reconciliation error' });
     }
   });
 
@@ -871,60 +907,27 @@ export function createPortalRouter(options: {
       return;
     }
 
+    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
+    if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
+      res.status(403).json({
+        success: false,
+        code: 'FILE_QUARANTINED',
+        scanStatus,
+        error:
+          scanStatus === 'flagged'
+            ? 'This file has been flagged by security screening and cannot be downloaded.'
+            : 'This file is quarantined pending security screening clearance and cannot be downloaded yet.',
+      });
+      return;
+    }
+
     const safeFileName = found.record.fileName.replace(/["\\\r\n]/g, '_');
     res.setHeader('Content-Type', found.record.mimeType || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.status(200).send(found.buffer);
-  });
-
-  router.get('/downloads/signed/:entitlementId', async (req: Request, res: Response) => {
-    const entitlementId = sanitizeText(req.params.entitlementId, 80);
-    const uid = sanitizeText(req.query.uid, 80);
-    const exp = Number(req.query.exp);
-    const sig = sanitizeText(req.query.sig, 128);
-
-    if (!entitlementId || !uid || !sig || !verifyDownloadUrlToken(`ent:${entitlementId}`, uid, exp, sig)) {
-      res.status(403).json({ success: false, error: 'Signed digital download link is invalid or has expired.' });
-      return;
-    }
-    if (!repo.recordDigitalDownload) {
-      res.status(503).json({ success: false, error: 'Digital downloads module unavailable.' });
-      return;
-    }
-    const outcome = await repo.recordDigitalDownload({
-      userId: uid,
-      entitlementId,
-      ipAddress: req.ip || 'unknown',
-      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
-    });
-    if (outcome.error || !outcome.entitlement) {
-      res.status(403).json({ success: false, error: outcome.error || 'Digital entitlement is not downloadable.' });
-      return;
-    }
-    const manifestPayload = JSON.stringify(
-      {
-        platform: 'OPHIREUM MULTIMEDIA PRODUCTION',
-        entitlementId: outcome.entitlement.id,
-        orderNumber: outcome.entitlement.orderNumber,
-        productName: outcome.entitlement.productName,
-        packageName: outcome.entitlement.packageName,
-        licenseKey: outcome.entitlement.licenseKey,
-        version: outcome.entitlement.versionLabel,
-        downloadsUsed: `${outcome.entitlement.downloadCount}/${outcome.entitlement.maxDownloads}`,
-        issuedAt: new Date().toISOString(),
-        terms: 'Licensed strictly to the verified purchasing client account under OPHIREUM Digital Product Licensing Terms.',
-      },
-      null,
-      2
-    );
-    const safeFileName = `ophireum-license-${outcome.entitlement.orderNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.status(200).send(manifestPayload);
   });
 
   // =========================================================================
@@ -936,18 +939,31 @@ export function createPortalRouter(options: {
   // Dashboard Overview
   router.get('/dashboard', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    const [profile, orders, projects, wallet, tickets, activities, products, notifications, subscriptions] =
-      await Promise.all([
-        repo.getProfile(userId),
-        repo.listOrders(userId),
-        repo.listProjects(userId),
-        repo.getWallet(userId),
-        repo.listSupportTickets(userId),
-        repo.listActivities(userId, 12),
-        repo.listProducts(),
-        repo.listNotifications(userId),
-        repo.listSubscriptions(userId),
-      ]);
+    const [
+      profile,
+      orders,
+      projects,
+      wallet,
+      tickets,
+      activities,
+      products,
+      notifications,
+      subscriptions,
+      customInquiries,
+      approvedProposals,
+    ] = await Promise.all([
+      repo.getProfile(userId),
+      repo.listOrders(userId),
+      repo.listProjects(userId),
+      repo.getWallet(userId),
+      repo.listSupportTickets(userId),
+      repo.listActivities(userId, 12),
+      repo.listProducts(),
+      repo.listNotifications(userId),
+      repo.listSubscriptions(userId),
+      repo.listCustomInquiries(userId),
+      repo.listApprovedProposals(userId),
+    ]);
 
     const activeOrders = orders.filter((o) => !['completed', 'cancelled'].includes(o.fulfillmentStatus)).length;
     const pendingPayments = orders.filter((o) => ['unpaid', 'pending', 'processing'].includes(o.paymentStatus)).length;
@@ -966,17 +982,23 @@ export function createPortalRouter(options: {
         completedProjects,
         pendingPayments,
         openSupportRequests,
+        serviceInquiriesCount: customInquiries.length,
+        approvedProposalsCount: approvedProposals.filter((p) => p.status === 'approved').length,
       },
       recentOrders: orders.slice(0, 5),
       activeProjectsList: projects.filter((p) => p.currentStage !== 'project_completed').slice(0, 5),
       recentActivities: activities,
-      recommendedServices: products.filter((p) => p.isFeatured).slice(0, 6),
+      recommendedServices: products
+        .filter((p) => p.isFeatured)
+        .slice(0, 6)
+        .map(sanitizeProductForPublicCatalog),
       unreadNotifications: notifications.filter((n) => !n.isRead).length,
       activeSubscriptionsCount: subscriptions.filter((s) => s.status === 'active').length,
+      commercialEngagementStatement: COMMERCIAL_ENGAGEMENT_STATEMENT,
     });
   });
 
-  // Catalog & Service Store
+  // Technology Solutions Directory (Zero Advertised Public Pricing)
   router.get('/catalog', async (req: PortalAuthenticatedRequest, res: Response) => {
     const categorySlug = sanitizeText(req.query.category, 80) || undefined;
     const search = sanitizeText(req.query.q, 120) || undefined;
@@ -987,8 +1009,10 @@ export function createPortalRouter(options: {
     res.status(200).json({
       success: true,
       categories,
-      products,
-      fxRateReference: USD_TO_PHP_REFERENCE_RATE,
+      products: products.map(sanitizeProductForPublicCatalog),
+      commercialPolicy: corporateIdentity.commercialPolicy,
+      corporateServiceStatement: CORPORATE_SERVICE_STATEMENT,
+      commercialEngagementStatement: COMMERCIAL_ENGAGEMENT_STATEMENT,
     });
   });
 
@@ -996,13 +1020,14 @@ export function createPortalRouter(options: {
     const slug = sanitizeText(req.params.slug, 120);
     const product = await repo.getProductBySlug(slug);
     if (!product) {
-      res.status(404).json({ success: false, error: 'Service product not found.' });
+      res.status(404).json({ success: false, error: 'Technology solution not found.' });
       return;
     }
     res.status(200).json({
       success: true,
-      product,
-      fxRateReference: USD_TO_PHP_REFERENCE_RATE,
+      product: sanitizeProductForPublicCatalog(product),
+      commercialPolicy: corporateIdentity.commercialPolicy,
+      commercialEngagementStatement: COMMERCIAL_ENGAGEMENT_STATEMENT,
     });
   });
 
@@ -1016,7 +1041,7 @@ export function createPortalRouter(options: {
       : [];
     const estimatedMonthlyVolume = sanitizeText(req.body?.estimatedMonthlyVolume, 120);
     const projectDescription = sanitizeText(req.body?.projectDescription, 2000);
-    const budgetRange = sanitizeText(req.body?.budgetRange, 100);
+    const budgetRange = 'Subject to Formal Assessment';
     const expectedSchedule = sanitizeText(req.body?.expectedSchedule, 120);
     const supportingFileIds = Array.isArray(req.body?.supportingFileIds)
       ? req.body.supportingFileIds.map((s: unknown) => sanitizeText(s, 80)).filter(Boolean)
@@ -1043,7 +1068,7 @@ export function createPortalRouter(options: {
       companyName,
       contactPerson,
       email,
-      requiredServices: requiredServices.length > 0 ? requiredServices : ['Custom Enterprise Multimedia'],
+      requiredServices: requiredServices.length > 0 ? requiredServices : ['Customized Enterprise Solution'],
       estimatedMonthlyVolume,
       projectDescription,
       budgetRange,
@@ -1059,51 +1084,92 @@ export function createPortalRouter(options: {
     res.status(200).json({ success: true, inquiries });
   });
 
+  // M23: Client-Owned AI Front Desk Project Inquiries, Preliminary Masterplans & Inline Corrections
+  // SECURITY: Strictly scoped to req.portalUser.email — cross-client access is impossible.
+  router.get('/frontdesk/inquiries', async (req: PortalAuthenticatedRequest, res: Response) => {
+    try {
+      const clientEmail = req.portalUser!.email;
+      const records = frontDeskStore ? await frontDeskStore.listInquiriesForClientEmailDurable(clientEmail) : [];
+      res.status(200).json({
+        success: true,
+        count: records.length,
+        inquiries: records,
+        commercialEngagementStatement: COMMERCIAL_ENGAGEMENT_STATEMENT,
+      });
+    } catch (err) {
+      if (err instanceof FrontDeskPersistenceUnavailableError) {
+        res.status(503).json({ success: false, code: err.code, error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  router.patch('/frontdesk/inquiries/:referenceCode/corrections', async (req: PortalAuthenticatedRequest, res: Response) => {
+    if (!frontDeskStore) {
+      res.status(503).json({ success: false, error: 'AI Front Desk inquiry store is not enabled.' });
+      return;
+    }
+    try {
+      const referenceCode = sanitizeText(req.params.referenceCode, 80);
+      const clientEmail = req.portalUser!.email;
+      const patch = req.body?.patch && typeof req.body.patch === 'object' ? req.body.patch : {};
+      const note = sanitizeText(req.body?.note, 300) || undefined;
+      const expectedVersion =
+        typeof req.body?.expectedVersion === 'number' && Number.isFinite(req.body.expectedVersion)
+          ? Math.floor(req.body.expectedVersion)
+          : undefined;
+
+      const outcome = await frontDeskStore.applyClientPortalCorrectionDurable({
+        referenceCode,
+        authenticatedEmail: clientEmail,
+        patch,
+        note,
+        expectedVersion,
+      });
+
+      if (outcome.ok === false) {
+        res.status(outcome.statusCode).json({ success: false, error: outcome.error });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        inquiry: outcome.record,
+        message: 'Your inquiry profile and preliminary project masterplan have been updated.',
+      });
+    } catch (err) {
+      if (err instanceof FrontDeskPersistenceUnavailableError) {
+        res.status(503).json({ success: false, code: err.code, error: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  // Server-Authorized Formal Proposals (Scoped strictly to authenticated client)
+  router.get('/proposals', async (req: PortalAuthenticatedRequest, res: Response) => {
+    const proposals = await repo.listApprovedProposals(req.portalUser!.id);
+    res.status(200).json({
+      success: true,
+      proposals,
+      commercialEngagementStatement: COMMERCIAL_ENGAGEMENT_STATEMENT,
+    });
+  });
+
   // Shopping Cart (Server-Authoritative Totals)
   router.get('/cart', async (req: PortalAuthenticatedRequest, res: Response) => {
     const summary = await computeCartSummary(req.portalUser!.id);
     res.status(200).json({ success: true, cart: summary });
   });
 
-  router.post('/cart/items', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const userId = req.portalUser!.id;
-    const packageId = sanitizeText(req.body?.packageId, 120);
-    const quantity = Math.max(1, Math.min(25, Number.parseInt(String(req.body?.quantity || 1), 10) || 1));
-
-    const found = await repo.getPackageById(packageId);
-    if (!found) {
-      res.status(404).json({ success: false, error: 'Selected service package was not found in the catalog.' });
-      return;
-    }
-    if (found.pkg.isCustomQuote) {
-      res.status(400).json({
-        success: false,
-        error: 'Custom quotation packages must be submitted via Request a Custom Package.',
-      });
-      return;
-    }
-
-    const cart = await repo.getCart(userId);
-    const existing = cart.items.find((i) => i.packageId === packageId && !i.savedForLater);
-    const ts = new Date().toISOString();
-    if (existing) {
-      existing.quantity = Math.min(25, existing.quantity + quantity);
-      existing.updatedAt = ts;
-    } else {
-      cart.items.push({
-        id: crypto.randomUUID(),
-        cartId: cart.id,
-        productId: found.product.id,
-        packageId: found.pkg.id,
-        quantity,
-        savedForLater: false,
-        createdAt: ts,
-        updatedAt: ts,
-      });
-    }
-    await repo.saveCart(cart);
-    const summary = await computeCartSummary(userId);
-    res.status(200).json({ success: true, cart: summary });
+  router.post('/cart/items', async (_req: PortalAuthenticatedRequest, res: Response) => {
+    res.status(403).json({
+      success: false,
+      code: 'APPROVED_PROPOSAL_REQUIRED',
+      error:
+        'DESTRIA TECH INC delivers customized enterprise solutions exclusively. Public self-service checkout is disabled; please submit a service inquiry or consultation request to receive a formal approved proposal.',
+    });
   });
 
   router.patch('/cart/items/:itemId', async (req: PortalAuthenticatedRequest, res: Response) => {
@@ -1145,28 +1211,25 @@ export function createPortalRouter(options: {
   router.patch('/cart/preferences', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
     const cart = await repo.getCart(userId);
-    if (req.body?.currency === 'PHP' || req.body?.currency === 'USD') {
-      cart.currency = req.body.currency;
-    }
     if (req.body?.discountCode !== undefined) {
       const code = sanitizeText(req.body.discountCode, 40).toUpperCase();
-      if (!code) {
-        cart.discountCode = undefined;
-      } else {
-        const valid = await repo.getDiscountCode(code);
-        if (!valid) {
-          res.status(400).json({ success: false, error: 'Discount code is invalid or expired.' });
-          return;
-        }
-        cart.discountCode = valid.code;
+      if (code) {
+        res.status(400).json({
+          success: false,
+          code: 'PUBLIC_DISCOUNTS_DISABLED',
+          error:
+            'DESTRIA TECH INC does not advertise public discounts or promotional pricing. Commercial terms are determined exclusively within formal approved proposals.',
+        });
+        return;
       }
+      cart.discountCode = undefined;
     }
     await repo.saveCart(cart);
     const summary = await computeCartSummary(userId);
     res.status(200).json({ success: true, cart: summary });
   });
 
-  // Payment Providers Registry
+  // Payment Providers Registry (Used strictly for authorized approved proposals)
   router.get('/payment-providers', (_req: PortalAuthenticatedRequest, res: Response) => {
     res.status(200).json({
       success: true,
@@ -1174,11 +1237,12 @@ export function createPortalRouter(options: {
     });
   });
 
-  // Guided Checkout -> Server-Authoritative Order & Invoice Creation
+  // Authorized Commercial Proposal Settlement -> Server-Authoritative Order & Invoice Creation
+  // Public unapproved catalog checkout is strictly disabled (requires server-verified ApprovedProposal).
   router.post('/checkout', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
     if (!writeLimiter.allow(`checkout:${userId}`)) {
-      res.status(429).json({ success: false, error: 'Too many checkout requests. Please wait briefly.' });
+      res.status(429).json({ success: false, error: 'Too many settlement requests. Please wait briefly.' });
       return;
     }
 
@@ -1202,6 +1266,37 @@ export function createPortalRouter(options: {
       }
     }
 
+    const approvedProposalId = sanitizeText(req.body?.approvedProposalId, 120);
+    if (!approvedProposalId) {
+      res.status(403).json({
+        success: false,
+        code: 'APPROVED_PROPOSAL_REQUIRED',
+        error:
+          'Public self-checkout is disabled. An authorized DESTRIA TECH INC formal commercial proposal is required following consultation and technical assessment.',
+      });
+      return;
+    }
+
+    const proposal = await repo.getApprovedProposalById(userId, approvedProposalId);
+    if (!proposal || proposal.status !== 'approved' || proposal.items.length === 0) {
+      res.status(403).json({
+        success: false,
+        code: 'APPROVED_PROPOSAL_REQUIRED',
+        error:
+          'Approved commercial proposal not found, already settled, or not authorized for your account.',
+      });
+      return;
+    }
+
+    if (proposal.expiresAt && Date.parse(proposal.expiresAt) < Date.now()) {
+      res.status(403).json({
+        success: false,
+        code: 'PROPOSAL_EXPIRED',
+        error: 'This formal commercial proposal has expired. Please contact DESTRIA TECH INC for renewal.',
+      });
+      return;
+    }
+
     const paymentProvider = sanitizeText(req.body?.paymentProvider, 40) as PaymentProviderId;
     if (!PAYMENT_PROVIDERS.includes(paymentProvider)) {
       res.status(400).json({ success: false, error: 'Please select a valid payment method.' });
@@ -1221,13 +1316,6 @@ export function createPortalRouter(options: {
       return;
     }
 
-    // ALWAYS compute pricing strictly from server-side cart/catalog — NEVER trust browser amounts!
-    const cartSummary = await computeCartSummary(userId);
-    if (cartSummary.items.length === 0) {
-      res.status(400).json({ success: false, error: 'Your shopping cart is empty.' });
-      return;
-    }
-
     const reqInfo = req.body?.projectRequirements || {};
     const referenceFileIds = Array.isArray(reqInfo.referenceFileIds)
       ? reqInfo.referenceFileIds.map((id: unknown) => sanitizeText(id, 80)).filter(Boolean)
@@ -1240,31 +1328,31 @@ export function createPortalRouter(options: {
       return;
     }
     const projectRequirements = {
-      title: sanitizeText(reqInfo.title, 160),
-      instructions: sanitizeText(reqInfo.instructions, 3000),
+      title: sanitizeText(reqInfo.title, 160) || proposal.title,
+      instructions: sanitizeText(reqInfo.instructions, 3000) || proposal.scopeSummary,
       deliveryExpectation: sanitizeText(reqInfo.deliveryExpectation, 160),
       creativeBrief: sanitizeText(reqInfo.creativeBrief, 3000),
       specialInstructions: sanitizeText(reqInfo.specialInstructions, 1500),
       referenceFileIds,
     };
 
+    // ALWAYS compute settlement totals strictly from the server-stored Approved Proposal — NEVER trust browser amounts!
     const ts = new Date().toISOString();
     const { order, invoice, payment } = await repo.createOrder({
       userId,
-      currency: cartSummary.currency,
-      fxRateSnapshot: cartSummary.fxRateReference,
-      subtotalMinor: cartSummary.subtotalMinor,
-      discountCode: cartSummary.discountCode,
-      discountMinor: cartSummary.discountMinor,
-      taxMinor: cartSummary.taxMinor,
-      totalMinor: cartSummary.totalMinor,
+      currency: proposal.currency,
+      fxRateSnapshot: proposal.fxRateSnapshot,
+      subtotalMinor: proposal.subtotalMinor,
+      discountMinor: 0,
+      taxMinor: proposal.taxMinor,
+      totalMinor: proposal.totalMinor,
       paymentProvider,
       paymentStatus: 'pending',
       fulfillmentStatus: 'pending_payment',
       billingDetails: { fullName, email, phone, companyName, taxId, address },
       projectRequirements,
       idempotencyKey,
-      items: cartSummary.items.map((item) => ({
+      items: proposal.items.map((item) => ({
         id: crypto.randomUUID(),
         orderId: '',
         productId: item.productId,
@@ -1276,26 +1364,23 @@ export function createPortalRouter(options: {
         quantity: item.quantity,
         unitPriceMinor: item.unitPriceMinor,
         lineTotalMinor: item.lineTotalMinor,
-        creditsAllocated: item.creditsIncluded,
+        creditsAllocated: item.creditsAllocated,
         revisionLimit: item.revisionLimit,
       })),
       timeline: [
         {
           status: 'pending_payment' as OrderStatus,
-          label: 'Order Created — Pending Payment Verification',
-          note: `Server-calculated total ${formatMinorMoney(cartSummary.totalMinor, cartSummary.currency)}. No live charge collected while payment gateway is in readiness mode.`,
+          label: `Authorized Engagement Created (${proposal.proposalNumber}) — Pending Payment Verification`,
+          note: `Server-verified approved proposal total ${formatMinorMoney(proposal.totalMinor, proposal.currency)}.`,
           timestamp: ts,
         },
       ],
     });
 
-    // Clear active items from cart (preserve savedForLater items)
-    const cart = await repo.getCart(userId);
-    cart.items = cart.items.filter((i) => i.savedForLater);
-    cart.discountCode = undefined;
-    await repo.saveCart(cart);
+    await repo.markProposalAccepted(userId, proposal.id, order.id);
 
     const adapter = paymentRegistry.getAdapter(paymentProvider)!;
+    const canonicalOrderUrl = buildCanonicalPublicUrl(buildOrderDetailRoute(order.id));
     const paymentInitiation = await adapter.initiatePayment({
       orderId: order.id,
       orderNumber: order.orderNumber,
@@ -1303,35 +1388,31 @@ export function createPortalRouter(options: {
       currency: order.currency,
       customerEmail: email,
       idempotencyKey: payment.idempotencyKey,
-      returnUrl: `/portal/orders/${order.id}`,
+      returnUrl: canonicalOrderUrl,
+      cancelUrl: canonicalOrderUrl,
     });
 
-    if (emailService) {
-      await emailService
-        .enqueueAndSendOrderConfirmationEmail({
-          orderNumber: order.orderNumber,
-          recipientEmail: email,
-          currency: order.currency,
-          totalMinor: order.totalMinor,
-          paymentStatus: order.paymentStatus,
-        })
-        .catch(() => undefined);
-    }
+    const updatedPayment =
+      (await repo.updatePaymentInitiation?.(payment.id, {
+        providerTransactionId: paymentInitiation.providerTransactionId,
+        checkoutUrl: paymentInitiation.checkoutUrl,
+        environment: paymentInitiation.environment,
+        status: !paymentInitiation.initiated && paymentInitiation.environment !== 'disabled' ? 'failed' : undefined,
+        failureReason: !paymentInitiation.initiated ? paymentInitiation.message : undefined,
+      })) || payment;
 
     res.status(201).json({
       success: true,
+      proposalNumber: proposal.proposalNumber,
       order,
       invoice,
-      payment,
+      payment: updatedPayment,
       paymentInitiation,
     });
   });
 
   // Orders
   router.get('/orders', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (repo.expireStaleOrders) {
-      await repo.expireStaleOrders();
-    }
     const orders = await repo.listOrders(req.portalUser!.id);
     res.status(200).json({ success: true, orders });
   });
@@ -1451,28 +1532,6 @@ export function createPortalRouter(options: {
       return;
     }
     res.status(200).json({ success: true, subscription: updated });
-  });
-
-  router.post('/subscriptions/:subscriptionId/change-plan', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.changeSubscriptionPlan) {
-      res.status(503).json({ success: false, error: 'Subscription plan management unavailable.' });
-      return;
-    }
-    const newPackageId = sanitizeText(req.body?.packageId, 120);
-    if (!newPackageId) {
-      res.status(400).json({ success: false, error: 'packageId is required.' });
-      return;
-    }
-    const result = await repo.changeSubscriptionPlan(
-      req.portalUser!.id,
-      sanitizeText(req.params.subscriptionId, 80),
-      newPackageId
-    );
-    if (result.error || !result.subscription) {
-      res.status(400).json({ success: false, error: result.error || 'Unable to update subscription plan.' });
-      return;
-    }
-    res.status(200).json({ success: true, subscription: result.subscription });
   });
 
   // Projects, Discussions, Deliverables & Revisions
@@ -1689,6 +1748,23 @@ export function createPortalRouter(options: {
       return;
     }
 
+    const signatureCheck = validateUploadedFileSignature(ext, buffer);
+    if (signatureCheck.ok === false) {
+      logStructured('warn', 'portal_file_upload_signature_rejected', {
+        userId,
+        fileName: baseName,
+        extension: ext,
+        reason: signatureCheck.reason,
+      });
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_FILE_SIGNATURE',
+        error: signatureCheck.reason,
+      });
+      return;
+    }
+
+    const contentSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const existingFiles = await repo.listAttachments(userId, projectId);
     const priorVersions = existingFiles.filter((f) => f.fileName.toLowerCase() === baseName.toLowerCase()).length;
     const storedFileName = `${userId}_${crypto.randomUUID()}.${ext}`;
@@ -1705,6 +1781,10 @@ export function createPortalRouter(options: {
         category,
         version: priorVersions + 1,
         uploadedByRole: 'client',
+        scanStatus: 'quarantined_unscanned',
+        quarantineReason:
+          'Automated antivirus/malware scanner is not integrated in this runtime; file signature verified and stored in private isolated vault.',
+        contentSha256,
       },
       buffer
     );
@@ -1727,22 +1807,37 @@ export function createPortalRouter(options: {
       res.status(404).json({ success: false, error: 'File not found or access denied.' });
       return;
     }
+    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
+    if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
+      res.status(403).json({
+        success: false,
+        code: 'FILE_QUARANTINED',
+        scanStatus,
+        error:
+          scanStatus === 'flagged'
+            ? 'This file has been flagged by security screening and cannot be downloaded.'
+            : 'This file is quarantined pending security screening clearance and cannot be downloaded yet.',
+      });
+      return;
+    }
     const exp = Math.floor(Date.now() / 1000) + 300; // 5-minute signed link
     const sig = signDownloadUrlToken(fileId, userId, exp);
     res.status(200).json({
       success: true,
       downloadUrl: `/api/portal/files/download/${encodeURIComponent(fileId)}?uid=${encodeURIComponent(userId)}&exp=${exp}&sig=${sig}`,
       expiresAt: new Date(exp * 1000).toISOString(),
+      scanStatus,
     });
   });
 
-  // Support Tickets (canonical /api/portal/support + backward-compatible /api/portal/support/tickets alias)
-  const handleListSupportTickets = async (req: PortalAuthenticatedRequest, res: Response) => {
+  // Support Tickets
+  router.get('/support', async (req: PortalAuthenticatedRequest, res: Response) => {
     const tickets = await repo.listSupportTickets(req.portalUser!.id);
     res.status(200).json({ success: true, tickets, categories: SUPPORT_CATEGORIES });
-  };
+  });
 
-  const handleCreateSupportTicket = async (req: PortalAuthenticatedRequest, res: Response) => {
+  router.post('/support', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
     const category = sanitizeText(req.body?.category, 60) as SupportTicketCategory;
     const subject = sanitizeText(req.body?.subject, 160);
@@ -1790,9 +1885,9 @@ export function createPortalRouter(options: {
     });
 
     res.status(201).json({ success: true, ticket });
-  };
+  });
 
-  const handleReplySupportTicket = async (req: PortalAuthenticatedRequest, res: Response) => {
+  router.post('/support/:ticketId/reply', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
     const ticketId = sanitizeText(req.params.ticketId, 80);
     const body = sanitizeText(req.body?.body, 3000);
@@ -1820,14 +1915,7 @@ export function createPortalRouter(options: {
       return;
     }
     res.status(200).json({ success: true, ticket });
-  };
-
-  router.get('/support', handleListSupportTickets);
-  router.get('/support/tickets', handleListSupportTickets);
-  router.post('/support', handleCreateSupportTicket);
-  router.post('/support/tickets', handleCreateSupportTicket);
-  router.post('/support/:ticketId/reply', handleReplySupportTicket);
-  router.post('/support/tickets/:ticketId/reply', handleReplySupportTicket);
+  });
 
   // Notifications
   router.get('/notifications', async (req: PortalAuthenticatedRequest, res: Response) => {
@@ -1960,6 +2048,17 @@ export function createPortalRouter(options: {
     if (req.portalSessionTokenHash) {
       await repo.revokeOtherUserSessions(user.id, req.portalSessionTokenHash);
     }
+    if (emailService) {
+      const profile = await repo.getProfile(user.id);
+      await emailService.sendPortalSecurityAlertEmail({
+        to: user.email,
+        fullName: profile?.fullName || user.email.split('@')[0],
+        eventTitle: 'Client Portal Password Updated',
+        eventDetails:
+          'Your Client Portal password was changed from Security Settings and all other active sessions were signed out.',
+        correlationId: (req as any).correlationId,
+      });
+    }
     res.status(200).json({
       success: true,
       message: 'Password updated successfully. All other active sessions have been signed out.',
@@ -1986,9 +2085,22 @@ export function createPortalRouter(options: {
     const token = crypto.randomBytes(24).toString('hex');
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await repo.requestEmailChange(user.id, newEmail, sha256Hex(token), expiresAt);
+    const profile = await repo.getProfile(user.id);
+    const emailDispatch = emailService
+      ? await emailService.sendPortalEmailChangeEmail({
+          to: newEmail,
+          fullName: profile?.fullName || user.email.split('@')[0],
+          confirmationToken: token,
+          correlationId: (req as any).correlationId,
+        })
+      : { deliveryStatus: 'unconfigured' as const, provider: 'resend' };
     res.status(200).json({
       success: true,
-      message: 'Verification code issued to confirm your new email address.',
+      emailDelivery: emailDispatch,
+      message:
+        emailDispatch.deliveryStatus === 'provider_accepted'
+          ? 'Verification email accepted for delivery to confirm your new email address.'
+          : 'Verification code issued to confirm your new email address.',
       ...(isDevHelperEnabled ? { devEmailChangeToken: token } : {}),
     });
   });
@@ -2019,412 +2131,81 @@ export function createPortalRouter(options: {
     });
   });
 
-  // Future-Ready Permission-Scoped Client Portal Assistant (Strictly Read-Only Guidance)
+  // Permission-Scoped Client Portal Assistant (Read-Only Guidance + Commercial Policy Enforced)
   router.post('/assistant/ask', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    const question = sanitizeText(req.body?.question, 800).toLowerCase();
+    const rawQuestion = sanitizeText(req.body?.question, 800);
+    const question = rawQuestion.toLowerCase();
     if (!question) {
       res.status(400).json({ success: false, error: 'Please enter a question.' });
       return;
     }
 
-    const [orders, projects, wallet, files] = await Promise.all([
+    // 1. Authoritative Commercial Policy & Corporate Identity Guardrail Check
+    const policy = classifyCommercialPolicyIntent(rawQuestion);
+    if (policy.approvedResponse) {
+      res.status(200).json({
+        success: true,
+        answer: policy.approvedResponse,
+        suggestedRoute: policy.isPricingRestricted ? ROUTES.PORTAL.STORE : ROUTES.PORTAL.SUPPORT,
+        policyEnforced: policy.isPricingRestricted,
+        scopeNotice:
+          'Read-only corporate guidance governed by DESTRIA TECH INC commercial policy. Informational only.',
+      });
+      return;
+    }
+
+    const [orders, projects, wallet, files, proposals] = await Promise.all([
       repo.listOrders(userId),
       repo.listProjects(userId),
       repo.getWallet(userId),
       repo.listAttachments(userId),
+      repo.listApprovedProposals(userId),
     ]);
 
     let answer =
-      'I can help you choose services, understand package inclusions, prepare project briefs, check your order or project status, locate files, or route support questions. I cannot change prices, confirm payments, adjust credits, or issue refunds.';
-    let suggestedRoute = '/portal/store';
+      'I can help you explore customized technology solution frameworks, submit service inquiries, check your approved proposals, track active project workspaces, locate private files, or contact Support Center. For official commercial inquiries, email info@destriatech.com or call +1 (307) 419-4277.';
+    let suggestedRoute: string = ROUTES.PORTAL.STORE;
 
-    if (question.includes('order') || question.includes('payment') || question.includes('invoice')) {
+    if (question.includes('proposal') || question.includes('inquiry')) {
+      answer =
+        proposals.length > 0
+          ? `You have ${proposals.length} authorized commercial proposal(s) on file. Review them in the Service Inquiries & Proposals workspace.`
+          : 'You can initiate a customized enterprise Service Inquiry directly from the Technology Solutions Directory to request a consultation and formal proposal.';
+      suggestedRoute = ROUTES.PORTAL.CART;
+    } else if (question.includes('order') || question.includes('payment') || question.includes('invoice')) {
       answer =
         orders.length > 0
-          ? `You currently have ${orders.length} order(s). Your latest order is ${orders[0].orderNumber} (${orders[0].fulfillmentStatus.replace(/_/g, ' ')}, payment: ${orders[0].paymentStatus.replace(/_/g, ' ')}). Payments are confirmed exclusively via verified server webhooks.`
-          : 'You have not placed an order yet. Browse the Service Store to add a package to your cart and review itemized pricing at checkout.';
-      suggestedRoute = '/portal/orders';
+          ? `You currently have ${orders.length} authorized engagement order(s). Your latest record is ${orders[0].orderNumber} (${orders[0].fulfillmentStatus.replace(/_/g, ' ')}, payment: ${orders[0].paymentStatus.replace(/_/g, ' ')}). Payments are confirmed exclusively via verified server webhooks.`
+          : 'You do not have an authorized engagement order yet. Explore our Technology Solutions Directory and submit a Service Inquiry to coordinate a consultation and formal proposal.';
+      suggestedRoute = ROUTES.PORTAL.ORDERS;
     } else if (question.includes('credit') || question.includes('balance')) {
-      answer = `Your wallet currently shows ${wallet.availableCredits.toLocaleString()} available credits, ${wallet.pendingCredits.toLocaleString()} pending credits (awaiting verified payment), and ${wallet.usedCredits.toLocaleString()} used credits.`;
-      suggestedRoute = '/portal/credits';
+      answer = `Your authorized account ledger currently shows ${wallet.availableCredits.toLocaleString()} available credits, ${wallet.pendingCredits.toLocaleString()} pending credits, and ${wallet.usedCredits.toLocaleString()} used credits.`;
+      suggestedRoute = ROUTES.PORTAL.CREDITS;
     } else if (question.includes('project') || question.includes('brief') || question.includes('revision')) {
       answer =
         projects.length > 0
           ? `You have ${projects.length} project workspace(s). Latest: ${projects[0].referenceNumber} — "${projects[0].title}" (${projects[0].progressPercent}% progress, ${projects[0].revisionsUsed}/${projects[0].revisionLimit} revisions used).`
-          : 'You can create a project brief from My Projects or include project instructions directly during Step 3 of checkout.';
-      suggestedRoute = '/portal/projects';
+          : 'You can create or review project requirements inside Project Workspaces once an engagement is initiated.';
+      suggestedRoute = ROUTES.PORTAL.PROJECTS;
     } else if (question.includes('file') || question.includes('deliverable') || question.includes('download')) {
-      answer = `You have ${files.length} private file(s) stored in your File Center. All downloads use time-limited signed URLs restricted strictly to your account.`;
-      suggestedRoute = '/portal/files';
+      answer = `You have ${files.length} private file(s) stored in your Deliverables & File Vault. All downloads use time-limited signed URLs restricted strictly to your account.`;
+      suggestedRoute = ROUTES.PORTAL.FILES;
     } else if (question.includes('support') || question.includes('refund') || question.includes('help')) {
-      answer = 'For billing, refund reviews, or technical assistance, open a ticket in Support Center so our authorized team can assist you.';
-      suggestedRoute = '/portal/support';
+      answer =
+        'For engagement support, authorized billing questions, or technical assistance, open a ticket in Support Center, email info@destriatech.com, or call +1 (307) 419-4277.';
+      suggestedRoute = ROUTES.PORTAL.SUPPORT;
     }
+
+    const enforced = enforceCommercialPolicyOnOutput(answer, rawQuestion);
 
     res.status(200).json({
       success: true,
-      answer,
+      answer: enforced.replyText,
       suggestedRoute,
+      policyEnforced: enforced.enforced,
       scopeNotice: 'Read-only client guidance scoped strictly to your authenticated account.',
     });
-  });
-
-  // ---- Customer Organization ----
-  router.get('/organization', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const org = repo.getOrganization ? await repo.getOrganization(req.portalUser!.id) : null;
-    res.status(200).json({ success: true, organization: org });
-  });
-
-  router.patch('/organization', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.upsertOrganization) {
-      res.status(503).json({ success: false, error: 'Organization module unavailable.' });
-      return;
-    }
-    const membersRaw = Array.isArray(req.body?.members) ? req.body.members : undefined;
-    const members = membersRaw
-      ? membersRaw.slice(0, 25).map((m: any) => ({
-          id: sanitizeText(m?.id, 80) || crypto.randomUUID(),
-          email: sanitizeText(m?.email, 180).toLowerCase(),
-          role: ['owner', 'billing_admin', 'project_manager', 'member'].includes(m?.role) ? m.role : 'member',
-          status: ['invited', 'active', 'revoked'].includes(m?.status) ? m.status : 'invited',
-          addedAt: sanitizeText(m?.addedAt, 40) || new Date().toISOString(),
-        }))
-      : undefined;
-
-    const org = await repo.upsertOrganization(req.portalUser!.id, {
-      legalName: req.body?.legalName !== undefined ? sanitizeText(req.body.legalName, 160) : undefined,
-      tradeName: req.body?.tradeName !== undefined ? sanitizeText(req.body.tradeName, 160) : undefined,
-      taxId: req.body?.taxId !== undefined ? sanitizeText(req.body.taxId, 80) : undefined,
-      industry: req.body?.industry !== undefined ? sanitizeText(req.body.industry, 100) : undefined,
-      billingEmail: req.body?.billingEmail !== undefined ? sanitizeText(req.body.billingEmail, 180).toLowerCase() : undefined,
-      billingAddress: req.body?.billingAddress !== undefined ? sanitizeText(req.body.billingAddress, 400) : undefined,
-      country: req.body?.country !== undefined ? sanitizeText(req.body.country, 80) : undefined,
-      members,
-    });
-    res.status(200).json({ success: true, organization: org });
-  });
-
-  // ---- Promotions & Offers ----
-  router.get('/offers', async (_req: PortalAuthenticatedRequest, res: Response) => {
-    const offers = repo.listDiscountCodes ? await repo.listDiscountCodes(false) : [];
-    res.status(200).json({ success: true, offers });
-  });
-
-  // ---- Guest Cart Merge ----
-  router.post('/cart/merge', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const itemsRaw = Array.isArray(req.body?.items) ? req.body.items : [];
-    const userId = req.portalUser!.id;
-    const cart = await repo.getCart(userId);
-    let mergedCount = 0;
-
-    for (const raw of itemsRaw.slice(0, 20)) {
-      const packageId = sanitizeText(raw?.packageId, 80);
-      const quantity = Math.min(20, Math.max(1, Number(raw?.quantity || 1)));
-      if (!packageId) continue;
-      const found = await repo.getPackageById(packageId);
-      if (!found || found.pkg.isCustomQuote) continue;
-      const existing = cart.items.find((i) => i.packageId === packageId && !i.savedForLater);
-      if (existing) {
-        existing.quantity = Math.min(20, existing.quantity + quantity);
-        existing.updatedAt = new Date().toISOString();
-      } else {
-        const now = new Date().toISOString();
-        cart.items.push({
-          id: crypto.randomUUID(),
-          cartId: cart.id,
-          productId: found.product.id,
-          packageId: found.pkg.id,
-          quantity,
-          savedForLater: false,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-      mergedCount += 1;
-    }
-
-    await repo.saveCart(cart);
-    res.status(200).json({ success: true, mergedCount, cart });
-  });
-
-  // ---- Digital Entitlements & Downloads ----
-  router.get('/downloads', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const userId = req.portalUser!.id;
-    const [entitlements, logs] = await Promise.all([
-      repo.listDigitalEntitlements ? repo.listDigitalEntitlements(userId) : [],
-      repo.listDigitalDownloadLogs ? repo.listDigitalDownloadLogs(userId) : [],
-    ]);
-    res.status(200).json({ success: true, entitlements, logs });
-  });
-
-  router.post('/downloads/:entitlementId/download', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.recordDigitalDownload) {
-      res.status(503).json({ success: false, error: 'Digital downloads module unavailable.' });
-      return;
-    }
-    const entitlementId = sanitizeText(req.params.entitlementId, 80);
-    const outcome = await repo.recordDigitalDownload({
-      userId: req.portalUser!.id,
-      entitlementId,
-      ipAddress: req.ip || 'unknown',
-      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
-    });
-    if (outcome.error || !outcome.entitlement) {
-      res.status(400).json({ success: false, error: outcome.error || 'Unable to authorize download.' });
-      return;
-    }
-    const manifest = {
-      platform: 'OPHIREUM MULTIMEDIA PRODUCTION',
-      entitlementId: outcome.entitlement.id,
-      orderNumber: outcome.entitlement.orderNumber,
-      productName: outcome.entitlement.productName,
-      packageName: outcome.entitlement.packageName,
-      licenseKey: outcome.entitlement.licenseKey,
-      version: outcome.entitlement.versionLabel,
-      downloadsUsed: `${outcome.entitlement.downloadCount}/${outcome.entitlement.maxDownloads}`,
-      issuedAt: new Date().toISOString(),
-      terms: 'Licensed strictly to the verified purchasing client account under OPHIREUM Digital Product Licensing Terms.',
-    };
-    res.status(200).json({
-      success: true,
-      entitlement: outcome.entitlement,
-      downloadLog: outcome.log,
-      licenseManifest: manifest,
-    });
-  });
-
-  router.post('/downloads/:entitlementId/sign', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (isProd && !hasStrongSigningSecret) {
-      res.status(503).json({
-        success: false,
-        error: 'Signed download service is unavailable until PORTAL_SIGNING_SECRET is configured.',
-      });
-      return;
-    }
-    const userId = req.portalUser!.id;
-    const entitlementId = sanitizeText(req.params.entitlementId, 80);
-    const ent = repo.getDigitalEntitlementById
-      ? await repo.getDigitalEntitlementById(userId, entitlementId)
-      : (await (repo.listDigitalEntitlements ? repo.listDigitalEntitlements(userId) : [])).find(
-          (e) => e.id === entitlementId
-        ) || null;
-    if (!ent) {
-      res.status(404).json({ success: false, error: 'Digital entitlement not found.' });
-      return;
-    }
-    if (ent.status !== 'active') {
-      res.status(403).json({ success: false, error: `Entitlement is ${ent.status} and cannot be downloaded.` });
-      return;
-    }
-    if (ent.expiresAt && Date.parse(ent.expiresAt) < Date.now()) {
-      res.status(403).json({ success: false, error: 'Digital entitlement license has expired.' });
-      return;
-    }
-    if (ent.downloadCount >= ent.maxDownloads) {
-      res.status(403).json({ success: false, error: `Maximum download limit (${ent.maxDownloads}) reached.` });
-      return;
-    }
-    const exp = Math.floor(Date.now() / 1000) + 300;
-    const sig = signDownloadUrlToken(`ent:${entitlementId}`, userId, exp);
-    const signedPath = `/api/portal/downloads/signed/${encodeURIComponent(entitlementId)}?uid=${encodeURIComponent(userId)}&exp=${exp}&sig=${sig}`;
-    res.status(200).json({
-      success: true,
-      downloadUrl: signedPath,
-      signedDownloadUrl: signedPath,
-      expiresAt: new Date(exp * 1000).toISOString(),
-    });
-  });
-
-  // ---- Customer Optional TOTP MFA (Encrypted Secret + Replay Prevention + Recovery Codes) ----
-  router.get('/security/mfa', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const state = repo.getUserMfaState ? await repo.getUserMfaState(req.portalUser!.id) : { enabled: false };
-    res.status(200).json({
-      success: true,
-      mfa: {
-        enabled: state.enabled,
-        enrolledAt: state.enrolledAt || null,
-        recoveryCodesRemaining: state.recoveryCodeHashes?.length || 0,
-      },
-    });
-  });
-
-  router.post('/security/mfa/enroll', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.setUserMfaState) {
-      res.status(503).json({ success: false, error: 'MFA unavailable.' });
-      return;
-    }
-    const {
-      generateTotpSecret,
-      buildTotpOtpAuthUri,
-      encryptMfaSecret,
-      generateRecoveryCodes,
-      hashRecoveryCode,
-    } = await import('../auth');
-    const mfaEncKey =
-      (process.env.MFA_ENCRYPTION_KEY || process.env.ADMIN_SESSION_SECRET || 'ophireum-portal-mfa-key').trim();
-    const secret = generateTotpSecret();
-    const recoveryCodes = generateRecoveryCodes(10);
-    await repo.setUserMfaState(req.portalUser!.id, {
-      enabled: false,
-      encryptedSecret: encryptMfaSecret(secret, mfaEncKey),
-      recoveryCodeHashes: recoveryCodes.map(hashRecoveryCode),
-      failedAttempts: 0,
-      lockedUntil: undefined,
-    });
-    res.status(200).json({
-      success: true,
-      secret,
-      otpAuthUri: buildTotpOtpAuthUri(req.portalUser!.email, secret, 'OPHIREUM Client Portal'),
-      recoveryCodes,
-    });
-  });
-
-  router.post('/security/mfa/confirm', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.getUserMfaState || !repo.setUserMfaState) {
-      res.status(503).json({ success: false, error: 'MFA unavailable.' });
-      return;
-    }
-    const code = sanitizeText(req.body?.code, 20);
-    const state = await repo.getUserMfaState(req.portalUser!.id);
-    if (state.lockedUntil && Date.parse(state.lockedUntil) > Date.now()) {
-      res.status(429).json({ success: false, error: 'Too many failed MFA attempts. Try again later.' });
-      return;
-    }
-    const { decryptMfaSecret, verifyTotpCodeWithStep } = await import('../auth');
-    const mfaEncKey =
-      (process.env.MFA_ENCRYPTION_KEY || process.env.ADMIN_SESSION_SECRET || 'ophireum-portal-mfa-key').trim();
-    const plainSecret = state.encryptedSecret ? decryptMfaSecret(state.encryptedSecret, mfaEncKey) : state.secret;
-    if (!plainSecret) {
-      res.status(400).json({ success: false, error: 'Initiate MFA enrollment first.' });
-      return;
-    }
-    const check = verifyTotpCodeWithStep(plainSecret, code);
-    const isReplay =
-      check.valid &&
-      state.lastUsedStep !== undefined &&
-      check.matchedStep !== undefined &&
-      check.matchedStep <= state.lastUsedStep;
-    if (!check.valid || isReplay) {
-      const nextFails = (state.failedAttempts || 0) + 1;
-      await repo.setUserMfaState(req.portalUser!.id, {
-        ...state,
-        failedAttempts: nextFails,
-        lockedUntil: nextFails >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : undefined,
-      });
-      res.status(400).json({
-        success: false,
-        error: isReplay
-          ? 'This authenticator code was already used. Wait for the next 30-second code.'
-          : 'Invalid 6-digit authenticator code.',
-      });
-      return;
-    }
-    await repo.setUserMfaState(req.portalUser!.id, {
-      ...state,
-      enabled: true,
-      secret: undefined,
-      lastUsedStep: check.matchedStep,
-      failedAttempts: 0,
-      lockedUntil: undefined,
-      enrolledAt: new Date().toISOString(),
-    });
-    res.status(200).json({ success: true, mfaEnabled: true });
-  });
-
-  router.post('/security/mfa/disable', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.setUserMfaState) {
-      res.status(503).json({ success: false, error: 'MFA unavailable.' });
-      return;
-    }
-    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    if (!verifyPassword(currentPassword, req.portalUser!.passwordHash)) {
-      res.status(403).json({ success: false, error: 'Current password verification required to disable MFA.' });
-      return;
-    }
-    await repo.setUserMfaState(req.portalUser!.id, { enabled: false });
-    res.status(200).json({ success: true, mfaEnabled: false });
-  });
-
-  // ---- Privacy, Consent Ledger & Personal Data Export (RA 10173 / GDPR) ----
-  router.get('/privacy/consents', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const consents = repo.listConsents ? await repo.listConsents(req.portalUser!.id) : [];
-    res.status(200).json({ success: true, consents });
-  });
-
-  router.post('/privacy/consents', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.recordConsent) {
-      res.status(503).json({ success: false, error: 'Consent ledger unavailable.' });
-      return;
-    }
-    const policySlug = sanitizeText(req.body?.policySlug, 80).toLowerCase();
-    const policyVersion = sanitizeText(req.body?.policyVersion, 40) || '2026.1-draft';
-    if (!policySlug) {
-      res.status(400).json({ success: false, error: 'policySlug is required.' });
-      return;
-    }
-    const consent = await repo.recordConsent({
-      userId: req.portalUser!.id,
-      email: req.portalUser!.email,
-      policySlug,
-      policyVersion,
-      accepted: req.body?.accepted !== false,
-      ipAddress: req.ip || 'unknown',
-      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
-    });
-    res.status(201).json({ success: true, consent });
-  });
-
-  router.get('/privacy/export', async (req: PortalAuthenticatedRequest, res: Response) => {
-    if (!repo.exportUserPersonalData) {
-      res.status(503).json({ success: false, error: 'Data export unavailable.' });
-      return;
-    }
-    const exportBundle = await repo.exportUserPersonalData(req.portalUser!.id);
-    res.status(200).json({ success: true, exportBundle });
-  });
-
-  // ---- Feature-Flag Gated, Tenant-Isolated Client AI Workspaces (Phase 22.17) ----
-  const derivePortalTenantScope = (user: PortalUserRecord): string =>
-    `client_${user.id.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase()}`;
-
-  router.get('/ai-workspace', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const cc = options.commandCenterService;
-    if (!cc || !cc.isClientAiWorkspacesEnabled()) {
-      res.status(403).json({
-        success: false,
-        code: 'CLIENT_AI_WORKSPACES_DISABLED',
-        error: 'Client AI Workspaces are currently disabled by platform feature flag (CLIENT_AI_WORKSPACES_ENABLED=false).',
-      });
-      return;
-    }
-    const callerScope = derivePortalTenantScope(req.portalUser!);
-    const outcome = await cc.getWorkspaceForTenant(callerScope, callerScope);
-    if (outcome.error || !outcome.workspace) {
-      res.status(outcome.statusCode || 404).json({ success: false, error: outcome.error });
-      return;
-    }
-    res.status(200).json({ success: true, workspace: outcome.workspace });
-  });
-
-  router.get('/ai-workspace/:tenantScope', async (req: PortalAuthenticatedRequest, res: Response) => {
-    const cc = options.commandCenterService;
-    if (!cc || !cc.isClientAiWorkspacesEnabled()) {
-      res.status(403).json({
-        success: false,
-        code: 'CLIENT_AI_WORKSPACES_DISABLED',
-        error: 'Client AI Workspaces are currently disabled by platform feature flag.',
-      });
-      return;
-    }
-    const callerScope = derivePortalTenantScope(req.portalUser!);
-    const requestedScope = sanitizeText(req.params.tenantScope, 64);
-    const outcome = await cc.getWorkspaceForTenant(requestedScope, callerScope);
-    if (outcome.error || !outcome.workspace) {
-      res.status(outcome.statusCode || 403).json({ success: false, error: outcome.error });
-      return;
-    }
-    res.status(200).json({ success: true, workspace: outcome.workspace });
   });
 
   return router;

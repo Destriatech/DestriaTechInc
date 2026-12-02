@@ -1,54 +1,68 @@
-import React, { useState } from 'react';
-import { ArrowLeft, CheckCircle2, Lock, Mail, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowLeft, CheckCircle2, Mail, Phone, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
+import { corporateIdentity } from '../../data/companyConfig';
+import { ROUTES, scrubSensitiveAuthParamsFromUrl } from '../../config/routes';
+import { supabase } from '../../services/supabaseService';
 import { usePortalAuth } from '../PortalAuthContext';
 import { usePortalRouter } from '../PortalRouter';
 import { portalRequest } from '../portalApi';
+export { ClientPortalLoginPage as PortalLoginPage } from '../login/ClientPortalLoginPage';
 
 const AuthShell: React.FC<{
   title: string;
   subtitle: string;
   children: React.ReactNode;
 }> = ({ title, subtitle, children }) => {
-  const { exitToPublicSite } = usePortalRouter();
-
   return (
-    <div className="min-h-screen bg-[#FAF8F4] text-[#0F1D36] grid lg:grid-cols-[440px_1fr]">
+    <div className="min-h-screen bg-[#F3F4F6] text-[#111827] grid lg:grid-cols-[440px_1fr]">
       {/* Left Brand Panel */}
-      <aside className="hidden lg:flex flex-col justify-between bg-[#0F1D36] text-[#E8E4DA] p-10">
+      <aside className="hidden lg:flex flex-col justify-between bg-[#0B1F3B] text-[#F3F4F6] p-10">
         <div>
-          <button
-            onClick={exitToPublicSite}
+          <Link
+            to={ROUTES.HOME}
             className="inline-flex items-center gap-2 text-xs text-slate-300 hover:text-white transition-colors cursor-pointer mb-10"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Return to Ophireum Website</span>
-          </button>
+            <span>Return to DESTRIA TECH INC Website</span>
+          </Link>
           <div className="mb-8">
             <BrandLogo
               variant="horizontal"
               theme="portal-dark"
               size="lg"
               ring="gold"
-              title="Ophireum Multimedia"
-              subtitle="Client Operations Portal"
+              title={corporateIdentity.legalName}
+              subtitle={`${corporateIdentity.networkName} · Client Portal`}
               eager
             />
           </div>
           <h2 className="text-2xl font-bold text-white leading-snug tracking-tight">
-            One calm workspace for your services, projects, billing, and deliverables.
+            One secure workspace for enterprise engagements, formal proposals, projects, and deliverables.
           </h2>
           <p className="mt-4 text-sm text-slate-300 leading-relaxed">
-            Order multimedia & AI creative packages, share project briefs, collaborate directly with our production desk, and download verified deliverables securely.
+            Initiate customized technology inquiries, review authorized commercial proposals, collaborate with our engineering teams, and access verified deliverables securely.
           </p>
         </div>
 
         <div className="pt-6 border-t border-white/10 space-y-2 text-xs text-slate-400">
           <div className="flex items-center gap-2 text-slate-200">
-            <ShieldCheck className="w-4 h-4 text-[#D9B664] shrink-0" />
-            <span>Private client isolation & server-verified transactions</span>
+            <ShieldCheck className="w-4 h-4 text-[#D4AF37] shrink-0" />
+            <span>Private client isolation &amp; server-verified records</span>
           </div>
-          <p>Ophireum Multimedia Production · Clark Freeport Zone, Pampanga, Philippines</p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300 pt-1">
+            <a href={corporateIdentity.contact.telephone.href} className="inline-flex items-center gap-1.5 text-[#00C2C7] hover:underline">
+              <Phone className="w-3.5 h-3.5" />
+              <span>{corporateIdentity.contact.telephone.display}</span>
+            </a>
+            <a href={`mailto:${corporateIdentity.contact.email}`} className="inline-flex items-center gap-1.5 hover:text-white">
+              <Mail className="w-3.5 h-3.5" />
+              <span>{corporateIdentity.contact.email}</span>
+            </a>
+          </div>
+          <p className="text-[11px] leading-relaxed">{corporateIdentity.headquarters.fullAddress}</p>
+          <p>{corporateIdentity.legalName} ({corporateIdentity.abbreviation}) · {corporateIdentity.networkName}</p>
         </div>
       </aside>
 
@@ -61,16 +75,16 @@ const AuthShell: React.FC<{
               theme="light"
               size="md"
               ring="gold"
-              title="Ophireum Multimedia"
-              subtitle="Client Portal"
+              title="DESTRIA TECH INC"
+              subtitle="DESTRIA NETWORK"
               eager
             />
-            <button
-              onClick={exitToPublicSite}
-              className="text-xs font-medium text-[#0F4C3A] hover:underline cursor-pointer"
+            <Link
+              to={ROUTES.HOME}
+              className="text-xs font-medium text-[#0B1F3B] hover:underline cursor-pointer"
             >
               Public Website
-            </button>
+            </Link>
           </div>
 
           <div className="bg-white border border-[#E6E2D8] rounded-xl p-6 sm:p-8">
@@ -81,104 +95,6 @@ const AuthShell: React.FC<{
         </div>
       </main>
     </div>
-  );
-};
-
-export const PortalLoginPage: React.FC = () => {
-  const { login } = usePortalAuth();
-  const { navigate, query } = usePortalRouter();
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const nextPath = query.get('next');
-  const safeNext =
-    nextPath &&
-    nextPath.startsWith('/portal/') &&
-    !nextPath.startsWith('//') &&
-    !nextPath.includes('://')
-      ? nextPath
-      : '/portal/dashboard';
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setBusy(true);
-    try {
-      await login(email, password);
-      navigate(safeNext, { replace: true });
-    } catch (err: any) {
-      setError(err?.message || 'Unable to sign in.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <AuthShell
-      title="Sign in to your account"
-      subtitle="Access your orders, projects, credits, invoices, and deliverables."
-    >
-      <form onSubmit={handleSubmit} className="space-y-4">
-        {error && (
-          <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-[#B91C1C]">
-            {error}
-          </div>
-        )}
-        <div>
-          <label className="block text-xs font-semibold text-[#334155] mb-1.5">Email Address</label>
-          <input
-            type="email"
-            required
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@company.com"
-            className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
-          />
-        </div>
-        <div>
-          <div className="flex items-center justify-between mb-1.5">
-            <label className="block text-xs font-semibold text-[#334155]">Password</label>
-            <button
-              type="button"
-              onClick={() => navigate('/portal/forgot-password')}
-              className="text-xs font-medium text-[#0F4C3A] hover:underline cursor-pointer"
-            >
-              Forgot password?
-            </button>
-          </div>
-          <input
-            type="password"
-            required
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Enter your password"
-            className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={busy}
-          className="w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer flex items-center justify-center gap-2"
-        >
-          <Lock className="w-4 h-4" />
-          <span>{busy ? 'Signing in...' : 'Sign In'}</span>
-        </button>
-      </form>
-
-      <div className="mt-6 pt-5 border-t border-[#E6E2D8] text-center text-sm text-[#475569]">
-        New to Ophireum Multimedia?{' '}
-        <button
-          onClick={() => navigate('/portal/register')}
-          className="font-semibold text-[#0F4C3A] hover:underline cursor-pointer"
-        >
-          Create a client account
-        </button>
-      </div>
-    </AuthShell>
   );
 };
 
@@ -205,7 +121,7 @@ export const PortalRegisterPage: React.FC = () => {
     setBusy(true);
     try {
       await register({ firstName, lastName, companyName, phone, email, password });
-      navigate('/portal/verify-email', { replace: true });
+      navigate(ROUTES.PORTAL.VERIFY_EMAIL, { replace: true });
     } catch (err: any) {
       setError(err?.message || 'Registration failed.');
     } finally {
@@ -277,7 +193,7 @@ export const PortalRegisterPage: React.FC = () => {
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+63 9XX XXX XXXX"
+              placeholder="+1 / +63 XXX XXX XXXX"
               className="w-full px-3 py-2.5 text-sm bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
             />
           </div>
@@ -317,12 +233,12 @@ export const PortalRegisterPage: React.FC = () => {
 
       <div className="mt-6 pt-5 border-t border-[#E6E2D8] text-center text-sm text-[#475569]">
         Already have an account?{' '}
-        <button
-          onClick={() => navigate('/portal/login')}
+        <Link
+          to={ROUTES.PORTAL.LOGIN}
           className="font-semibold text-[#0F4C3A] hover:underline cursor-pointer"
         >
           Sign in
-        </button>
+        </Link>
       </div>
     </AuthShell>
   );
@@ -330,11 +246,20 @@ export const PortalRegisterPage: React.FC = () => {
 
 export const PortalVerifyEmailPage: React.FC = () => {
   const { user, devVerificationToken, setDevVerificationToken, refreshSession } = usePortalAuth();
-  const { navigate, query } = usePortalRouter();
+  const { query } = usePortalRouter();
   const [token, setToken] = useState(query.get('token') || devVerificationToken || '');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+
+  // Capture incoming verification token from clean URL query and remove it from the address bar
+  useEffect(() => {
+    const incomingToken = query.get('token');
+    if (incomingToken) {
+      setToken(incomingToken);
+      scrubSensitiveAuthParamsFromUrl();
+    }
+  }, [query]);
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -348,6 +273,7 @@ export const PortalVerifyEmailPage: React.FC = () => {
         skipAuth: true,
       });
       setDevVerificationToken(null);
+      scrubSensitiveAuthParamsFromUrl();
       await refreshSession();
       setMessage('Email address verified successfully.');
     } catch (err: any) {
@@ -381,7 +307,7 @@ export const PortalVerifyEmailPage: React.FC = () => {
   return (
     <AuthShell
       title="Verify your email address"
-      subtitle="Confirm ownership of your email to secure your Ophireum Multimedia account."
+      subtitle="Confirm ownership of your email to secure your Destria Tech Inc account."
     >
       {user?.emailVerified || message.includes('verified successfully') ? (
         <div className="space-y-4">
@@ -391,12 +317,13 @@ export const PortalVerifyEmailPage: React.FC = () => {
               Your email address is verified. You can now use all client portal features.
             </div>
           </div>
-          <button
-            onClick={() => navigate('/portal/dashboard', { replace: true })}
-            className="w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-sm font-semibold cursor-pointer"
+          <Link
+            to={ROUTES.PORTAL.DASHBOARD}
+            replace
+            className="block text-center w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-sm font-semibold cursor-pointer"
           >
             Continue to Dashboard
-          </button>
+          </Link>
         </div>
       ) : (
         <form onSubmit={handleVerify} className="space-y-4">
@@ -434,7 +361,7 @@ export const PortalVerifyEmailPage: React.FC = () => {
             <Mail className="w-4 h-4" />
             <span>{busy ? 'Verifying...' : 'Verify Email'}</span>
           </button>
-          <div className="flex items-center justify-between pt-2 text-xs gap-2">
+          <div className="flex items-center justify-between pt-2 text-xs">
             {user ? (
               <button
                 type="button"
@@ -447,19 +374,13 @@ export const PortalVerifyEmailPage: React.FC = () => {
             ) : (
               <span />
             )}
-            <button
-              type="button"
-              onClick={() => navigate(user ? '/portal/dashboard' : '/portal/login')}
-              className="text-[#475569] hover:text-[#0F1D36] cursor-pointer text-right"
+            <Link
+              to={user ? ROUTES.PORTAL.DASHBOARD : ROUTES.PORTAL.LOGIN}
+              className="text-[#475569] hover:text-[#0F1D36] cursor-pointer"
             >
-              {user ? 'Continue with unverified access →' : 'Back to Sign In'}
-            </button>
+              {user ? 'Skip for now →' : 'Back to Sign In'}
+            </Link>
           </div>
-          {user && (
-            <p className="text-[11px] text-[#64748B] leading-relaxed">
-              Verified email ownership is required for full account security and official correspondence notifications. Verification links expire after 24 hours and are single-use.
-            </p>
-          )}
         </form>
       )}
     </AuthShell>
@@ -467,33 +388,26 @@ export const PortalVerifyEmailPage: React.FC = () => {
 };
 
 export const PortalForgotPasswordPage: React.FC = () => {
-  const { navigate, query } = usePortalRouter();
-  const initialToken = (query.get('token') || '').trim();
-  const [step, setStep] = useState<'request' | 'reset' | 'done'>(initialToken ? 'reset' : 'request');
+  const [step, setStep] = useState<'request' | 'reset' | 'done'>('request');
   const [email, setEmail] = useState('');
-  const [token, setToken] = useState(initialToken);
+  const [token, setToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [devNotice, setDevNotice] = useState(false);
-  const [dispatchNotice, setDispatchNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   const handleRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setDispatchNotice('');
     setBusy(true);
     try {
-      const res = await portalRequest<{ message: string; emailDispatchStatus?: string; devResetToken?: string }>(
+      const res = await portalRequest<{ message: string; devResetToken?: string }>(
         '/auth/forgot-password',
         { method: 'POST', body: { email }, skipAuth: true }
       );
       if (res.devResetToken) {
         setToken(res.devResetToken);
         setDevNotice(true);
-      }
-      if (res.message) {
-        setDispatchNotice(res.message);
       }
       setStep('reset');
     } catch (err: any) {
@@ -513,6 +427,7 @@ export const PortalForgotPasswordPage: React.FC = () => {
         body: { token: token.trim(), newPassword },
         skipAuth: true,
       });
+      scrubSensitiveAuthParamsFromUrl();
       setStep('done');
     } catch (err: any) {
       setError(err?.message || 'Unable to reset password.');
@@ -552,16 +467,17 @@ export const PortalForgotPasswordPage: React.FC = () => {
           >
             {busy ? 'Sending instructions...' : 'Send Reset Instructions'}
           </button>
+          <div className="text-center text-xs text-[#475569]">
+            Already received a recovery token?{' '}
+            <Link to={ROUTES.PORTAL.RESET_PASSWORD} className="font-semibold text-[#0F4C3A] hover:underline">
+              Enter Reset Token
+            </Link>
+          </div>
         </form>
       )}
 
       {step === 'reset' && (
         <form onSubmit={handleReset} className="space-y-4">
-          {dispatchNotice && (
-            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-[#334155]">
-              {dispatchNotice}
-            </div>
-          )}
           {devNotice && (
             <div className="p-3 rounded-lg bg-[#FFFBEB] border border-[#E7D8B1] text-xs text-[#785315]">
               Preview environment notice: your recovery token has been prefilled below for verification.
@@ -605,22 +521,201 @@ export const PortalForgotPasswordPage: React.FC = () => {
           <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-[#14532D]">
             Your password has been reset and all prior sessions were revoked. Sign in with your new password.
           </div>
-          <button
-            onClick={() => navigate('/portal/login', { replace: true })}
-            className="w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-sm font-semibold cursor-pointer"
+          <Link
+            to={ROUTES.PORTAL.LOGIN}
+            replace
+            className="block text-center w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-sm font-semibold cursor-pointer"
           >
             Return to Sign In
-          </button>
+          </Link>
         </div>
       )}
 
       <div className="mt-6 pt-5 border-t border-[#E6E2D8] text-center text-sm">
-        <button
-          onClick={() => navigate('/portal/login')}
+        <Link
+          to={ROUTES.PORTAL.LOGIN}
           className="text-[#475569] hover:text-[#0F1D36] cursor-pointer"
         >
           Back to Sign In
-        </button>
+        </Link>
+      </div>
+    </AuthShell>
+  );
+};
+
+export const PortalResetPasswordPage: React.FC = () => {
+  const { query } = usePortalRouter();
+  const [token, setToken] = useState(() => query.get('token') || '');
+  const [supabaseRecoveryReady, setSupabaseRecoveryReady] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState('');
+
+  // Capture query token OR allow Supabase Auth to exchange recovery callback parameters
+  // BEFORE scrubbing sensitive callback parameters from the browser address bar.
+  useEffect(() => {
+    const queryToken = query.get('token');
+    if (queryToken) {
+      setToken(queryToken);
+      scrubSensitiveAuthParamsFromUrl();
+      return;
+    }
+
+    if (supabase && typeof window !== 'undefined') {
+      const hash = window.location.hash || '';
+      const hasRecoveryFragment = /access_token=|recovery_token=|type=recovery/i.test(hash);
+      const hasCode = query.has('code');
+      if (hasRecoveryFragment || hasCode) {
+        void supabase.auth.getSession().then(({ data }) => {
+          if (data.session) {
+            setSupabaseRecoveryReady(true);
+            scrubSensitiveAuthParamsFromUrl();
+          }
+        });
+      }
+    }
+  }, [query]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (newPassword.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (supabaseRecoveryReady && supabase && !token.trim()) {
+        const { error: supaErr } = await supabase.auth.updateUser({ password: newPassword });
+        if (supaErr) {
+          throw new Error(supaErr.message || 'Unable to update password.');
+        }
+      } else {
+        if (!token.trim()) {
+          throw new Error('A valid password recovery token is required.');
+        }
+        await portalRequest('/auth/reset-password', {
+          method: 'POST',
+          body: { token: token.trim(), newPassword },
+          skipAuth: true,
+        });
+      }
+      scrubSensitiveAuthParamsFromUrl();
+      setDone(true);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to reset password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell
+      title="Reset Your Password"
+      subtitle="Set a new password for your DESTRIA TECH INC Client Portal account."
+    >
+      {error && (
+        <div
+          role="alert"
+          className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-[#B91C1C]"
+        >
+          {error}
+        </div>
+      )}
+
+      {done ? (
+        <div className="space-y-4">
+          <div className="p-4 rounded-lg bg-emerald-50 border border-emerald-200 flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 text-[#15803D] shrink-0 mt-0.5" />
+            <div className="text-sm text-[#14532D]">
+              Your password has been updated and prior sessions have been revoked. Please sign in with your new credentials.
+            </div>
+          </div>
+          <Link
+            to={ROUTES.PORTAL.LOGIN}
+            replace
+            className="block text-center w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] text-white text-sm font-semibold"
+          >
+            Return to Sign In
+          </Link>
+        </div>
+      ) : (
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {!supabaseRecoveryReady && (
+            <div>
+              <label htmlFor="reset-token-input" className="block text-xs font-semibold text-[#334155] mb-1.5">
+                Recovery Token
+              </label>
+              <input
+                id="reset-token-input"
+                type="text"
+                required
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="Paste recovery token"
+                className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
+              />
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="reset-new-password" className="block text-xs font-semibold text-[#334155] mb-1.5">
+              New Password (8+ characters)
+            </label>
+            <input
+              id="reset-new-password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Enter new password"
+              className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="reset-confirm-password" className="block text-xs font-semibold text-[#334155] mb-1.5">
+              Confirm New Password
+            </label>
+            <input
+              id="reset-confirm-password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Re-enter new password"
+              className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#D8D3C8] rounded-lg text-[#0F1D36] focus:outline-none focus:border-[#0F4C3A]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2.5 px-4 rounded-lg bg-[#0F4C3A] hover:bg-[#0B3B2D] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+          >
+            {busy ? 'Updating password...' : 'Update Password'}
+          </button>
+        </form>
+      )}
+
+      <div className="mt-6 pt-5 border-t border-[#E6E2D8] flex items-center justify-between text-xs text-[#475569]">
+        <Link to={ROUTES.PORTAL.FORGOT_PASSWORD} className="hover:text-[#0F1D36]">
+          Request New Token
+        </Link>
+        <Link to={ROUTES.PORTAL.LOGIN} className="font-semibold text-[#0F4C3A] hover:underline">
+          Back to Sign In
+        </Link>
       </div>
     </AuthShell>
   );

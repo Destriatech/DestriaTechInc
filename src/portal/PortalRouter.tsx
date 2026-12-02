@@ -1,4 +1,14 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  ROUTES,
+  isPortalPathname,
+  migrateLegacyHashUrlBeforeBoot,
+  normalizeRoutePathname,
+  resolveApplicationBasePath,
+  resolveLegacyHashMigration,
+  type LocationLike,
+} from '../config/routes';
 
 interface PortalRouterContextValue {
   path: string;
@@ -9,109 +19,112 @@ interface PortalRouterContextValue {
 
 const PortalRouterContext = createContext<PortalRouterContextValue | null>(null);
 
+export type PortalLocationLike = LocationLike;
+
+export function resolveGitHubPagesRepoPrefix(hostname: string, pathname: string): string {
+  return resolveApplicationBasePath(hostname, pathname);
+}
+
+export function isLoginTargetPath(target: string): boolean {
+  const [pathname] = target.split('?');
+  return normalizeRoutePathname(pathname) === ROUTES.PORTAL.LOGIN;
+}
+
+/**
+ * Resolves a clean canonical URL for recognized legacy hash URLs (including
+ * `#/portal/login`, `#/portal/register`, `#/portal/forgot-password`,
+ * `#/portal/reset-password`, `#/portal/verify-email`, etc.) and trailing slashes.
+ * Preserves query parameters and never alters OAuth/recovery/anchor hashes.
+ */
+export function resolveCanonicalPortalLoginUrl(loc: PortalLocationLike): string | null {
+  return resolveLegacyHashMigration(loc);
+}
+
+export function canonicalizePortalLoginUrl(): boolean {
+  return migrateLegacyHashUrlBeforeBoot();
+}
+
 export function getCurrentPortalLocation(): { pathname: string; search: string } {
-  if (typeof window === 'undefined') return { pathname: '/', search: '' };
-  // Support hash fallback (#/portal/..., #/admin/..., #/legal/..., #/innovation/...) for static GitHub Pages deployments
-  const hash = window.location.hash || '';
-  if (
-    hash.startsWith('#/portal') ||
-    hash.startsWith('#/admin') ||
-    hash.startsWith('#/legal') ||
-    hash.startsWith('#/innovation')
-  ) {
-    const clean = hash.slice(1);
-    const [p, s = ''] = clean.split('?');
-    return { pathname: p, search: s ? `?${s}` : '' };
-  }
-  return { pathname: window.location.pathname, search: window.location.search };
+  if (typeof window === 'undefined') return { pathname: ROUTES.HOME, search: '' };
+  const prefix = resolveApplicationBasePath(window.location.hostname, window.location.pathname);
+  const rawPathname = window.location.pathname;
+  const stripped =
+    prefix && rawPathname.startsWith(prefix) ? rawPathname.slice(prefix.length) || '/' : rawPathname;
+  return {
+    pathname: normalizeRoutePathname(stripped),
+    search: window.location.search,
+  };
 }
 
 export function isPortalRoute(pathname?: string): boolean {
   const target = pathname ?? getCurrentPortalLocation().pathname;
-  return target === '/portal' || target.startsWith('/portal/');
+  return isPortalPathname(target);
 }
 
-export function isAdminRoute(pathname?: string): boolean {
-  const target = pathname ?? getCurrentPortalLocation().pathname;
-  return target === '/admin' || target.startsWith('/admin/');
-}
-
-export function isLegalRoute(pathname?: string): boolean {
-  const target = pathname ?? getCurrentPortalLocation().pathname;
-  return target === '/legal' || target.startsWith('/legal/');
-}
-
-export function isInnovationRoute(pathname?: string): boolean {
-  const target = pathname ?? getCurrentPortalLocation().pathname;
-  return target === '/innovation' || target.startsWith('/innovation/');
-}
-
-export function navigateToAppPath(to: string, replace = false) {
+/**
+ * Clean history-based portal navigation helper (never generates hash URLs).
+ */
+export function navigateToPortalPath(to: string, replace = false): void {
   if (typeof window === 'undefined') return;
   const cleanTarget = to.startsWith('/') ? to : `/${to}`;
-  const isStaticPagesHost =
-    window.location.hostname.endsWith('github.io') ||
-    (window.location.pathname.includes('/OMPNETWORK/') && !cleanTarget.startsWith('/OMPNETWORK'));
+  const [rawPath, rawSearch = ''] = cleanTarget.split('?');
+  const normalizedPath = normalizeRoutePathname(rawPath);
+  const prefix = resolveApplicationBasePath(window.location.hostname, window.location.pathname);
+  const nextUrl = `${prefix}${normalizedPath}${rawSearch ? `?${rawSearch}` : ''}`;
 
-  const isSpaSubApp =
-    cleanTarget.startsWith('/portal') ||
-    cleanTarget.startsWith('/admin') ||
-    cleanTarget.startsWith('/legal') ||
-    cleanTarget.startsWith('/innovation');
-
-  if (isStaticPagesHost && isSpaSubApp) {
-    const nextHash = `#${cleanTarget}`;
-    if (replace) window.history.replaceState(null, '', nextHash);
-    else window.history.pushState(null, '', nextHash);
-  } else if (
-    cleanTarget === '/' &&
-    (window.location.hash.startsWith('#/portal') ||
-      window.location.hash.startsWith('#/admin') ||
-      window.location.hash.startsWith('#/legal') ||
-      window.location.hash.startsWith('#/innovation'))
-  ) {
-    if (replace) window.history.replaceState(null, '', window.location.pathname);
-    else window.history.pushState(null, '', window.location.pathname);
+  if (replace) {
+    window.history.replaceState(null, '', nextUrl);
   } else {
-    if (replace) window.history.replaceState(null, '', cleanTarget);
-    else window.history.pushState(null, '', cleanTarget);
+    window.history.pushState(null, '', nextUrl);
   }
-  window.dispatchEvent(new Event('opm:routechange'));
-  window.scrollTo({ top: 0, behavior: 'auto' });
-}
-
-export function navigateToPortalPath(to: string, replace = false) {
-  navigateToAppPath(to, replace);
+  window.dispatchEvent(new PopStateEvent('popstate'));
 }
 
 export const PortalRouterProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [loc, setLoc] = useState(getCurrentPortalLocation);
+  const location = useLocation();
+  const rrNavigate = useNavigate();
 
   useEffect(() => {
-    const sync = () => setLoc(getCurrentPortalLocation());
-    window.addEventListener('popstate', sync);
-    window.addEventListener('hashchange', sync);
-    window.addEventListener('opm:routechange', sync);
-    return () => {
-      window.removeEventListener('popstate', sync);
-      window.removeEventListener('hashchange', sync);
-      window.removeEventListener('opm:routechange', sync);
-    };
-  }, []);
+    const migrated = migrateLegacyHashUrlBeforeBoot();
+    if (migrated && typeof window !== 'undefined') {
+      const current = getCurrentPortalLocation();
+      rrNavigate(`${current.pathname}${current.search}`, { replace: true });
+    }
+  }, [location.pathname, location.search, location.hash, rrNavigate]);
 
-  const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
-    navigateToAppPath(to, Boolean(options?.replace));
-  }, []);
+  const normalizedPath = useMemo(
+    () => normalizeRoutePathname(location.pathname),
+    [location.pathname]
+  );
+
+  const query = useMemo(() => new URLSearchParams(location.search), [location.search]);
+
+  const navigate = useCallback(
+    (to: string, options?: { replace?: boolean }) => {
+      const cleanTarget = to.startsWith('/') ? to : `/${to}`;
+      const [rawPath, rawSearch = ''] = cleanTarget.split('?');
+      const normalized = normalizeRoutePathname(rawPath);
+      const targetUrl = rawSearch ? `${normalized}?${rawSearch}` : normalized;
+      rrNavigate(targetUrl, { replace: Boolean(options?.replace) });
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+    },
+    [rrNavigate]
+  );
 
   const exitToPublicSite = useCallback(() => {
-    navigateToAppPath('/');
-  }, []);
+    rrNavigate(ROUTES.HOME);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [rrNavigate]);
 
   return (
     <PortalRouterContext.Provider
       value={{
-        path: loc.pathname,
-        query: new URLSearchParams(loc.search),
+        path: normalizedPath,
+        query,
         navigate,
         exitToPublicSite,
       }}

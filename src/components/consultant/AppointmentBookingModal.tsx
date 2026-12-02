@@ -14,17 +14,20 @@ import {
 } from 'lucide-react';
 import {
   ConsultationAppointment,
+  ConsultationSourceChannel,
+  ExecutiveConsultationPathway,
   supabaseService,
   AVAILABLE_SLOTS,
   ProjectBrief,
 } from '../../services/supabaseService';
-import { COMPANY_CONFIG } from '../../data/companyConfig';
+import { COMPANY_CONFIG, corporateIdentity } from '../../data/companyConfig';
 import { createIdempotencyKey } from '../../lib/apiClient';
 
 interface AppointmentBookingModalProps {
   isOpen: boolean;
   onClose: () => void;
   projectBrief?: ProjectBrief | null;
+  sourceChannel?: ConsultationSourceChannel;
   initialClientData?: {
     fullName: string;
     email: string;
@@ -38,6 +41,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
   isOpen,
   onClose,
   projectBrief,
+  sourceChannel = 'Public Website',
   initialClientData,
   onAppointmentBooked,
 }) => {
@@ -66,12 +70,14 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
 
   const dates = getUpcomingDates();
 
+  const [executivePathway, setExecutivePathway] = useState<ExecutiveConsultationPathway>('ceo');
   const [consultationType, setConsultationType] = useState<'video' | 'phone' | 'in_person'>('video');
   const [selectedDate, setSelectedDate] = useState<string>(dates[0]?.dateStr || '');
   const [selectedSlot, setSelectedSlot] = useState<string>('');
   const [bookedSlots, setBookedSlots] = useState<string[]>([]);
   const [availabilityError, setAvailabilityError] = useState<string | null>(null);
-  const [timezone, setTimezone] = useState<string>('Asia/Manila');
+  const [availabilityVerified, setAvailabilityVerified] = useState<boolean>(true);
+  const [timezone, setTimezone] = useState<string>('America/Denver');
   const [isCheckingSlots, setIsCheckingSlots] = useState<boolean>(false);
 
   const [clientName, setClientName] = useState<string>(
@@ -93,12 +99,13 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
     appointment: ConsultationAppointment;
     managementToken?: string;
     calendarSynced: boolean;
+    confirmationMessage?: string;
   } | null>(null);
 
   const idempotencyKeyRef = useRef<string>(createIdempotencyKey());
   useEffect(() => {
     idempotencyKeyRef.current = createIdempotencyKey();
-  }, [selectedDate, selectedSlot, consultationType, clientName, clientEmail, clientPhone]);
+  }, [executivePathway, selectedDate, selectedSlot, consultationType, clientName, clientEmail, clientPhone]);
 
   useEffect(() => {
     if (!isOpen || !selectedDate) return;
@@ -108,10 +115,11 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
     setAvailabilityError(null);
     setErrorMessage(null);
 
-    supabaseService.getBookedSlots(selectedDate).then((res) => {
+    supabaseService.getBookedSlots(selectedDate, timezone).then((res) => {
       if (isMounted) {
         setBookedSlots(res.bookedSlots);
-        setAvailabilityError(res.error || null);
+        setAvailabilityVerified(res.availabilityVerified);
+        setAvailabilityError(res.warning || res.error || null);
         setIsCheckingSlots(false);
       }
     });
@@ -119,7 +127,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
     return () => {
       isMounted = false;
     };
-  }, [isOpen, selectedDate]);
+  }, [isOpen, selectedDate, timezone]);
 
   if (!isOpen) return null;
 
@@ -139,16 +147,36 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
     setIsSubmitting(true);
     setErrorMessage(null);
 
+    const briefNotes = projectBrief
+      ? [
+          projectBrief.requirements.category ? `Category: ${projectBrief.requirements.category}` : '',
+          projectBrief.requirements.businessProblem
+            ? `Objective: ${projectBrief.requirements.businessProblem}`
+            : '',
+          projectBrief.requirements.keyFeatures.length > 0
+            ? `Key Requirements: ${projectBrief.requirements.keyFeatures.slice(0, 6).join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' | ')
+      : undefined;
+
     const res = await supabaseService.bookAppointment({
       fullName: clientName.trim(),
       email: clientEmail.trim(),
       phone: clientPhone.trim(),
       companyName: clientCompany.trim() || 'Enterprise Client',
       briefReferenceCode: projectBrief?.referenceCode,
+      executivePathway,
       consultationType,
+      consultationPurpose: projectBrief?.requirements.category || undefined,
+      selectedSolution: projectBrief?.technicalArchitecture.recommendedModules[0] || undefined,
       scheduledDate: selectedDate,
       scheduledTimeSlot: selectedSlot,
       clientTimezone: timezone,
+      sourceChannel,
+      availabilityVerified,
+      notes: briefNotes,
       idempotencyKey: idempotencyKeyRef.current,
     });
 
@@ -159,6 +187,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
         appointment: res.appointment,
         managementToken: res.managementToken,
         calendarSynced: Boolean(res.calendarSynced),
+        confirmationMessage: res.confirmationMessage,
       });
       if (onAppointmentBooked) {
         onAppointmentBooked(res.appointment);
@@ -206,7 +235,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                 Schedule Executive Consultation
               </h3>
               <p className="text-[11px] text-slate-400">
-                Server-Verified Slot Reservation with {COMPANY_CONFIG.founderCeo}
+                Server-Verified Slot Reservation with {COMPANY_CONFIG.name} Solutions Architecture Team
               </p>
             </div>
           </div>
@@ -258,7 +287,8 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                     ? 'This scheduling request has been marked cancelled and the time slot has been released.'
                     : submittedResult.calendarSynced
                     ? `Your consultation with ${submittedResult.appointment.assignedConsultant} is confirmed on our synchronized Google Calendar.`
-                    : `Your scheduling request has been safely reserved in our database as a Pending Scheduling Request. An executive coordinator will send the final calendar invite and meeting link shortly (or call ${COMPANY_CONFIG.mobile} for urgent requests).`}
+                    : submittedResult.confirmationMessage ||
+                      'Your consultation request has been successfully registered. The requested schedule remains subject to availability and formal confirmation by our authorized team.'}
                 </p>
               </div>
 
@@ -266,7 +296,15 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                 <div className="flex justify-between py-1 border-b border-slate-800">
                   <span className="text-slate-400">Status:</span>
                   <span className="font-mono font-bold text-[#00C2C7] uppercase">
-                    {submittedResult.appointment.status.replace('_', ' ')}
+                    {submittedResult.appointment.status === 'pending_review'
+                      ? 'Pending Scheduling Confirmation'
+                      : submittedResult.appointment.status.replace('_', ' ')}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1 border-b border-slate-800 gap-3">
+                  <span className="text-slate-400 shrink-0">Executive Pathway:</span>
+                  <span className="font-semibold text-white text-right">
+                    {submittedResult.appointment.assignedConsultant}
                   </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-slate-800">
@@ -276,15 +314,27 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                   </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-slate-800">
-                  <span className="text-slate-400">Time Slot (PHT):</span>
+                  <span className="text-slate-400">Time Slot ({submittedResult.appointment.clientTimezone}):</span>
                   <span className="font-bold text-[#00C2C7] font-mono">
                     {submittedResult.appointment.scheduledTimeSlot}
                   </span>
                 </div>
+                {submittedResult.appointment.utcScheduledAt && (
+                  <div className="flex justify-between py-1 border-b border-slate-800">
+                    <span className="text-slate-400">Equivalent UTC:</span>
+                    <span className="font-mono text-slate-200">
+                      {submittedResult.appointment.utcScheduledAt}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between py-1 border-b border-slate-800">
                   <span className="text-slate-400">Channel:</span>
-                  <span className="font-semibold text-white capitalize">
-                    {submittedResult.appointment.consultationType} Consultation
+                  <span className="font-semibold text-white">
+                    {submittedResult.appointment.consultationType === 'video'
+                      ? 'Video Call'
+                      : submittedResult.appointment.consultationType === 'phone'
+                      ? 'Phone Call'
+                      : 'Executive Briefing'}
                   </span>
                 </div>
                 {submittedResult.appointment.meetingLink && (
@@ -302,7 +352,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                 )}
                 {submittedResult.appointment.meetingLocation && (
                   <div className="py-1">
-                    <span className="text-slate-400 block text-[10px]">Office Location:</span>
+                    <span className="text-slate-400 block text-[10px]">Corporate Reference:</span>
                     <span className="text-white">{submittedResult.appointment.meetingLocation}</span>
                   </div>
                 )}
@@ -353,10 +403,54 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
             </div>
           ) : (
             <form onSubmit={handleConfirmBooking} className="space-y-6">
-              {/* Step 1: Channel */}
+              {/* Step 1: Executive Consultation Pathway (CEO vs. CTO) */}
               <div className="space-y-2">
                 <label className="block text-[11px] font-mono uppercase text-slate-400 font-bold">
-                  1. Select Consultation Channel
+                  1. Select Executive Consultation Pathway
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setExecutivePathway('ceo')}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      executivePathway === 'ceo'
+                        ? 'bg-[#D4AF37]/10 border-[#D4AF37] text-white shadow-md'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-[10px] font-mono uppercase text-[#D4AF37]">CEO Consultation</div>
+                    <div className="font-bold text-white text-xs mt-0.5">
+                      {corporateIdentity.leadership.ceo.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-relaxed">
+                      Corporate strategy, business development, strategic partnerships, enterprise engagements &amp; executive commercial discussions.
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExecutivePathway('cto')}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      executivePathway === 'cto'
+                        ? 'bg-[#00C2C7]/10 border-[#00C2C7] text-white shadow-md'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-[10px] font-mono uppercase text-[#00C2C7]">CTO Consultation</div>
+                    <div className="font-bold text-white text-xs mt-0.5">
+                      {corporateIdentity.leadership.cto.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-1 leading-relaxed">
+                      Technology architecture, AI systems, software engineering, blockchain, cloud infrastructure &amp; technical assessments.
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Step 2: Channel */}
+              <div className="space-y-2">
+                <label className="block text-[11px] font-mono uppercase text-slate-400 font-bold">
+                  2. Select Consultation Channel
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
@@ -386,7 +480,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                   >
                     <Phone className="w-4 h-4 text-[#D4AF37] mb-1.5" />
                     <div className="font-bold text-white text-xs">Phone Call</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">+63 Direct executive line</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">Direct callback to your number</div>
                   </button>
 
                   <button
@@ -399,17 +493,19 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                     }`}
                   >
                     <Building className="w-4 h-4 text-[#C0C7D1] mb-1.5" />
-                    <div className="font-bold text-white text-xs">In-Person</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">One West Aeropark, Clark</div>
+                    <div className="font-bold text-white text-xs">Executive Briefing</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      Arranged strictly by prior appointment with corporate leadership
+                    </div>
                   </button>
                 </div>
               </div>
 
-              {/* Step 2: Date & Slots */}
+              {/* Step 3: Date & Slots */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="block text-[11px] font-mono uppercase text-slate-400 font-bold">
-                    2. Select Consultation Date & Time Slot (PHT)
+                    3. Select Consultation Date &amp; Time Slot ({timezone})
                   </label>
                   <select
                     aria-label="Client Timezone"
@@ -417,12 +513,13 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                     onChange={(e) => setTimezone(e.target.value)}
                     className="px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300"
                   >
-                    <option value="Asia/Manila">Asia/Manila (UTC+8)</option>
-                    <option value="Asia/Singapore">Asia/Singapore (UTC+8)</option>
+                    <option value="America/Denver">America/Denver (Wyoming HQ · MT)</option>
+                    <option value="America/New_York">America/New_York (ET)</option>
+                    <option value="America/Los_Angeles">America/Los_Angeles (PT)</option>
                     <option value="UTC">UTC</option>
-                    <option value="America/Los_Angeles">America/Los_Angeles</option>
-                    <option value="America/New_York">America/New_York</option>
                     <option value="Europe/London">Europe/London</option>
+                    <option value="Asia/Singapore">Asia/Singapore (UTC+8)</option>
+                    <option value="Asia/Manila">Asia/Manila (UTC+8)</option>
                   </select>
                 </div>
 
@@ -484,10 +581,10 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                 </div>
               </div>
 
-              {/* Step 3: Contact */}
+              {/* Step 4: Contact */}
               <div className="space-y-3">
                 <label className="block text-[11px] font-mono uppercase text-slate-400 font-bold">
-                  3. Contact & Confirmation Information
+                  4. Contact &amp; Confirmation Information
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -519,7 +616,7 @@ export const AppointmentBookingModal: React.FC<AppointmentBookingModalProps> = (
                       required
                       value={clientPhone}
                       onChange={(e) => setClientPhone(e.target.value)}
-                      placeholder="+63 9XX XXX XXXX"
+                      placeholder="+1 / +63 XXX XXX XXXX"
                       className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-[#00C2C7]"
                     />
                   </div>

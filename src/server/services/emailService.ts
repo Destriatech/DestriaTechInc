@@ -1,75 +1,209 @@
-import { DatabaseRepository, SolutionRequestRecord, AppointmentRecord, EmailOutboxRecord } from '../db/types';
-import { escapeHtml } from '../validation';
-import { logStructured } from '../logger';
 import crypto from 'crypto';
-import { COMPANY_CONFIG } from '../../data/companyConfig';
-import { BRAND_ASSETS, CANONICAL_BRAND_ORIGIN } from '../../data/brandAssets';
+import { COMPANY_CONFIG, COMMERCIAL_ENGAGEMENT_STATEMENT, corporateIdentity } from '../../data/companyConfig';
+import { BRAND_ASSETS } from '../../data/brandAssets';
+import { getCatalogServiceById } from '../../data/serviceCatalog';
+import { ROUTES, buildCanonicalPublicUrl } from '../../config/routes';
+import { AppointmentRecord, CreateOutboxInput, DatabaseRepository, EmailOutboxRecord, SolutionRequestRecord } from '../db/types';
+import { logStructured } from '../logger';
 import {
-  CORPORATE_MAILBOX_DEFAULTS,
-  formatAuthorizedFromHeader,
-  renderCorporateBrandedEmail,
-  resolveAuthorizedMailbox,
-  sanitizeEmailHtml,
-} from './corporateEmailGateway';
+  DEFAULT_NOTIFICATION_FROM,
+  DualNotificationConfig,
+  DualNotificationOverrides,
+  isValidEmailAddress,
+  resolveDualNotificationConfig,
+  sanitizeEmailHeader,
+} from '../config/notificationRecipients';
+import { computeEquivalentUtcSlot } from '../utils/timezoneUtc';
+import {
+  FrontDeskSessionDossier,
+  PreliminaryProjectMasterplan,
+  buildFrontDeskClientConfirmationEmail,
+  buildFrontDeskExecutiveReportEmail,
+} from '../frontDeskEngine';
 
-export const OFFICIAL_EMAIL_BRAND_LOGO_URL = BRAND_ASSETS.hostedPrimaryLogoUrl;
-
-export interface EmailSendAttachmentPayload {
-  filename: string;
-  content: string; // base64
-  content_type?: string;
-}
-
-export interface EmailSendParams {
-  to: string | string[];
-  cc?: string[];
-  bcc?: string[];
-  from: string;
-  replyTo?: string;
+export interface EmailMessage {
+  to: string;
   subject: string;
   html: string;
   text: string;
-  headers?: Record<string, string>;
-  attachments?: EmailSendAttachmentPayload[];
+  replyTo?: string;
   idempotencyKey?: string;
 }
 
 export interface EmailSendResult {
-  status: 'sent' | 'failed' | 'unconfigured';
+  status: 'provider_accepted' | 'sent' | 'failed' | 'unconfigured';
   providerReference?: string;
+  providerAcceptedAt?: string;
+  retryAfterSeconds?: number;
+  httpStatus?: number;
   error?: string;
-}
-
-export interface ResendInboundMessagePayload {
-  id: string;
-  from: string;
-  to: string[];
-  cc?: string[];
-  subject: string;
-  html?: string;
-  text?: string;
-  reply_to?: string[];
-  message_id?: string;
-  headers?: Record<string, string>;
-  attachments?: Array<{ id?: string; filename?: string; content_type?: string; size?: number; content?: string }>;
 }
 
 export interface EmailTransport {
   readonly isConfigured: boolean;
-  send(params: EmailSendParams): Promise<EmailSendResult>;
-  fetchReceivedEmail?(emailId: string): Promise<ResendInboundMessagePayload | null>;
+  send(message: EmailMessage): Promise<EmailSendResult>;
 }
 
-export class ResendEmailTransport implements EmailTransport {
-  private readonly apiKey: string;
-  public readonly isConfigured: boolean;
+export type DeliveryStatusSummary =
+  | 'queued'
+  | 'provider_accepted'
+  | 'delivered'
+  | 'failed'
+  | 'dead_letter'
+  | 'bounced'
+  | 'complained'
+  | 'unconfigured';
 
-  constructor(apiKey?: string) {
-    this.apiKey = (apiKey ?? process.env.RESEND_API_KEY ?? '').trim();
-    this.isConfigured = Boolean(this.apiKey && !this.apiKey.includes('your_') && this.apiKey.length >= 10);
+export interface DualRecipientDeliveryOutcome {
+  customerStatus: DeliveryStatusSummary;
+  adminStatus: DeliveryStatusSummary;
+  overallStatus: DeliveryStatusSummary;
+  deliveryState:
+    | 'confirmed_delivered'
+    | 'provider_accepted_awaiting_webhook'
+    | 'partial_failure'
+    | 'retry_scheduled'
+    | 'failed'
+    | 'unconfigured';
+  notifiedRecipientsCount: number;
+  providerAcceptedRecipientsCount: number;
+  confirmedDeliveredRecipientsCount: number;
+  /** Strictly equals webhook-confirmed delivered count (NEVER inflated by provider acceptance). */
+  deliveredRecipientsCount: number;
+  failedRecipientsCount: number;
+  partialFailure: boolean;
+  notificationsEnabled: boolean;
+}
+
+export interface ResendWebhookEventPayload {
+  type?: string;
+  created_at?: string;
+  data?: {
+    email_id?: string;
+    to?: string[] | string;
+    subject?: string;
+    bounce?: { message?: string };
+  };
+}
+
+export const MAX_OUTBOX_DELIVERY_ATTEMPTS = 5;
+
+/**
+ * ERR-003: Deterministic recipient-identity idempotency key.
+ * Derived strictly from entity identity, notification purpose, event revision, and normalized lowercase
+ * recipient email hash — NEVER from recipient array position.
+ */
+export function buildNotificationIdempotencyKey(params: {
+  entityType: 'solution_request' | 'appointment';
+  entityReference: string;
+  notificationType: EmailOutboxRecord['notificationType'];
+  recipientEmail: string;
+  eventRevision?: number | string;
+}): string {
+  const prefix = params.entityType === 'solution_request' ? 'sol' : 'apt';
+  const normalizedRecipient = params.recipientEmail.trim().toLowerCase();
+  const recipientHash = crypto
+    .createHash('sha256')
+    .update(normalizedRecipient, 'utf8')
+    .digest('hex')
+    .slice(0, 20);
+  const revisionTag = String(params.eventRevision ?? 1)
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 24);
+  const safeRef = params.entityReference.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  return `${prefix}-${safeRef}-${params.notificationType}-r${revisionTag}-${recipientHash}`;
+}
+
+/**
+ * ERR-006: Validate and normalize external webhook timestamps into bounded UTC ISO-8601 strings
+ * before persisting to PostgreSQL timestamptz columns.
+ */
+export function normalizeWebhookTimestamp(
+  rawTimestamp?: unknown,
+  svixTimestampHeader?: string
+): { iso: string; validSource: boolean; source: 'payload' | 'svix_header' | 'server_fallback' } {
+  const nowMs = Date.now();
+  const minAllowedMs = Date.UTC(2020, 0, 1);
+  const maxAllowedMs = nowMs + 15 * 60 * 1000; // allow at most 15 min clock skew into future
+
+  const tryParseMs = (candidate: unknown): number | null => {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      const ms = candidate < 1e12 ? candidate * 1000 : candidate;
+      return ms >= minAllowedMs && ms <= maxAllowedMs ? ms : null;
+    }
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (!trimmed || trimmed.length > 64) return null;
+      if (/^\d{9,13}$/.test(trimmed)) {
+        const num = Number(trimmed);
+        const ms = trimmed.length <= 10 ? num * 1000 : num;
+        return ms >= minAllowedMs && ms <= maxAllowedMs ? ms : null;
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed >= minAllowedMs && parsed <= maxAllowedMs) {
+        return parsed;
+      }
+    }
+    return null;
+  };
+
+  const fromPayload = tryParseMs(rawTimestamp);
+  if (fromPayload !== null) {
+    return { iso: new Date(fromPayload).toISOString(), validSource: true, source: 'payload' };
   }
 
-  async send(params: EmailSendParams): Promise<EmailSendResult> {
+  const fromSvix = tryParseMs(svixTimestampHeader);
+  if (fromSvix !== null) {
+    return { iso: new Date(fromSvix).toISOString(), validSource: true, source: 'svix_header' };
+  }
+
+  return { iso: new Date(nowMs).toISOString(), validSource: false, source: 'server_fallback' };
+}
+
+function parseRetryAfterSeconds(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    return Math.min(900, Math.max(5, secs));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+    if (diffSec > 0) return Math.min(900, Math.max(5, diffSec));
+  }
+  return undefined;
+}
+
+/**
+ * Production Resend transactional email transport.
+ * - Honestly reports 'unconfigured' when RESEND_API_KEY is absent instead of faking delivery.
+ * - ERR-001: NEVER fabricates provider message IDs when Resend omits or returns an empty `id`.
+ * - Enforces request timeouts via AbortController and parses HTTP 429 Retry-After headers.
+ * - Sanitizes headers to prevent CR/LF header injection and passes Idempotency-Key + Reply-To.
+ */
+export class ResendEmailTransport implements EmailTransport {
+  private readonly apiKey: string;
+  private readonly fromAddress: string;
+  private readonly timeoutMs: number;
+  private readonly endpointUrl: string;
+
+  constructor(
+    apiKey = process.env.RESEND_API_KEY || '',
+    fromAddress = process.env.EMAIL_FROM || DEFAULT_NOTIFICATION_FROM,
+    options: { timeoutMs?: number; endpointUrl?: string } = {}
+  ) {
+    this.apiKey = apiKey.trim();
+    this.fromAddress = sanitizeEmailHeader(fromAddress || DEFAULT_NOTIFICATION_FROM, 180);
+    this.timeoutMs = options.timeoutMs ?? 12000;
+    this.endpointUrl = options.endpointUrl || 'https://api.resend.com/emails';
+  }
+
+  public get isConfigured(): boolean {
+    return Boolean(this.apiKey);
+  }
+
+  async send(message: EmailMessage): Promise<EmailSendResult> {
     if (!this.isConfigured) {
       return {
         status: 'unconfigured',
@@ -77,1118 +211,2062 @@ export class ResendEmailTransport implements EmailTransport {
       };
     }
 
-    try {
-      const toList = Array.isArray(params.to) ? params.to : [params.to];
-      const payloadBody: Record<string, unknown> = {
-        from: params.from,
-        to: toList,
-        subject: params.subject,
-        html: params.html,
-        text: params.text,
+    if (!isValidEmailAddress(message.to)) {
+      return {
+        status: 'failed',
+        error: 'Rejected invalid recipient email address.',
       };
-      if (params.cc && params.cc.length > 0) payloadBody.cc = params.cc;
-      if (params.bcc && params.bcc.length > 0) payloadBody.bcc = params.bcc;
-      if (params.replyTo) payloadBody.reply_to = params.replyTo;
-      if (params.headers && Object.keys(params.headers).length > 0) payloadBody.headers = params.headers;
-      if (params.attachments && params.attachments.length > 0) payloadBody.attachments = params.attachments;
+    }
 
-      const response = await fetch('https://api.resend.com/emails', {
+    const safeTo = sanitizeEmailHeader(message.to, 254).toLowerCase();
+    const safeSubject = sanitizeEmailHeader(message.subject, 240);
+    const safeReplyTo =
+      message.replyTo && isValidEmailAddress(message.replyTo)
+        ? sanitizeEmailHeader(message.replyTo, 254).toLowerCase()
+        : undefined;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+      };
+      if (message.idempotencyKey) {
+        headers['Idempotency-Key'] = sanitizeEmailHeader(message.idempotencyKey, 128);
+      }
+
+      const response = await fetch(this.endpointUrl, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-          ...(params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : {}),
-        },
-        body: JSON.stringify(payloadBody),
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          from: this.fromAddress,
+          to: [safeTo],
+          subject: safeSubject,
+          html: message.html,
+          text: message.text,
+          ...(safeReplyTo ? { reply_to: safeReplyTo } : {}),
+        }),
       });
 
-      const payload = await response.json().catch(() => ({}));
+      const retryAfterSeconds =
+        response.status === 429 ? parseRetryAfterSeconds(response.headers.get('retry-after')) : undefined;
+
+      const body = (await response.json().catch(() => ({}))) as { id?: unknown; message?: string };
       if (!response.ok) {
         return {
           status: 'failed',
-          error: payload?.message || payload?.error || `Resend API error HTTP ${response.status}`,
+          httpStatus: response.status,
+          retryAfterSeconds,
+          error: body.message || `Resend HTTP ${response.status}`,
         };
       }
 
+      // ERR-001: Strictly require a real non-empty provider message ID from Resend. NEVER fabricate one!
+      const realProviderId = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!realProviderId || realProviderId.length > 160) {
+        return {
+          status: 'failed',
+          httpStatus: response.status,
+          error: 'Resend API returned HTTP 2xx without a valid provider message ID; marking retryable failure instead of fabricating an ID.',
+        };
+      }
+
+      const acceptedAt = new Date().toISOString();
       return {
-        status: 'sent',
-        providerReference: typeof payload?.id === 'string' ? payload.id : undefined,
+        status: 'provider_accepted',
+        providerReference: realProviderId,
+        providerAcceptedAt: acceptedAt,
+        httpStatus: response.status,
       };
     } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError' || /abort|timeout/i.test(String(err?.message || ''));
       return {
         status: 'failed',
-        error: err?.message || 'Network failure calling email provider',
+        error: isTimeout
+          ? `Resend API request timed out after ${this.timeoutMs}ms.`
+          : err?.message || 'Network failure dispatching email via Resend.',
       };
-    }
-  }
-
-  /**
-   * Fetches complete inbound email content from the official Resend Receiving API
-   * when an `email.received` webhook carries only metadata/email_id.
-   */
-  async fetchReceivedEmail(emailId: string): Promise<ResendInboundMessagePayload | null> {
-    if (!this.isConfigured || !emailId) return null;
-    try {
-      const safeId = encodeURIComponent(emailId.trim());
-      const response = await fetch(`https://api.resend.com/emails/receiving/${safeId}`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-      });
-      if (!response.ok) return null;
-      const data = await response.json().catch(() => null);
-      if (!data || typeof data !== 'object') return null;
-      return data as ResendInboundMessagePayload;
-    } catch {
-      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
 
+/**
+ * Verifies Resend / Svix HMAC-SHA256 webhook signatures using constant-time comparison
+ * and enforces a 5-minute replay tolerance window.
+ */
+export function verifyResendWebhookSignature(params: {
+  rawBody: string;
+  svixId?: string;
+  svixTimestamp?: string;
+  svixSignature?: string;
+  secret: string;
+  toleranceSeconds?: number;
+}): { ok: boolean; reason?: string } {
+  const { rawBody, svixId, svixTimestamp, svixSignature, secret, toleranceSeconds = 300 } = params;
+  if (!secret || !secret.trim()) {
+    return { ok: false, reason: 'Webhook verification secret is not configured.' };
+  }
+  if (!svixId || !svixTimestamp || !svixSignature) {
+    return { ok: false, reason: 'Missing required webhook signature headers.' };
+  }
+  const tsSeconds = Number(svixTimestamp);
+  if (!Number.isFinite(tsSeconds)) {
+    return { ok: false, reason: 'Invalid webhook timestamp header.' };
+  }
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSeconds - tsSeconds) > toleranceSeconds) {
+    return { ok: false, reason: 'Webhook timestamp outside acceptable replay window.' };
+  }
+
+  const trimmedSecret = secret.trim();
+  const keyBytes = trimmedSecret.startsWith('whsec_')
+    ? Buffer.from(trimmedSecret.slice('whsec_'.length), 'base64')
+    : Buffer.from(trimmedSecret, 'utf8');
+
+  const signedContent = `${svixId}.${svixTimestamp}.${rawBody}`;
+  const expectedSig = crypto.createHmac('sha256', keyBytes).update(signedContent).digest('base64');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+
+  const candidates = svixSignature
+    .split(/\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  for (const candidate of candidates) {
+    const [version, sigValue] = candidate.split(',');
+    if (version !== 'v1' || !sigValue) continue;
+    const candidateBuf = Buffer.from(sigValue, 'utf8');
+    if (
+      candidateBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(candidateBuf, expectedBuf)
+    ) {
+      return { ok: true };
+    }
+  }
+
+  return { ok: false, reason: 'Webhook HMAC signature verification failed.' };
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const CORPORATE_CONFIDENTIALITY_NOTICE =
+  'CONFIDENTIALITY NOTICE: This automated notification and any associated inquiry or consultation information are intended solely for authorized personnel of DESTRIA TECH INC. Unauthorized review, use, disclosure, or distribution is strictly prohibited.';
+
+function renderCorporateSignatureHtml(): string {
+  const officialPhone = escapeHtml(corporateIdentity.contact.telephone.display);
+  const officialPhoneHref = escapeHtml(corporateIdentity.contact.telephone.href);
+  const officialEmail = escapeHtml(corporateIdentity.contact.email);
+  const officialAddress = escapeHtml(corporateIdentity.headquarters.fullAddress);
+  const portalLoginUrl = escapeHtml(buildCanonicalPublicUrl(ROUTES.PORTAL.LOGIN));
+
+  return `
+    <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1E293B;font-size:12px;color:#CBD5E1;line-height:1.6;">
+      <div style="font-weight:700;color:#FFFFFF;letter-spacing:0.4px;">DESTRIA TECH INC</div>
+      <div style="color:#00C2C7;font-size:11px;margin-bottom:6px;">Enterprise Technology &amp; Digital Transformation</div>
+      <div>${officialAddress}</div>
+      <div>Telephone: <a href="${officialPhoneHref}" style="color:#00C2C7;text-decoration:none;">${officialPhone}</a></div>
+      <div>Email: <a href="mailto:${officialEmail}" style="color:#00C2C7;text-decoration:none;">${officialEmail}</a></div>
+      <div>Website: <a href="https://destriatech.com/" style="color:#00C2C7;text-decoration:none;">https://destriatech.com/</a></div>
+      <div>Client Portal: <a href="${portalLoginUrl}" style="color:#00C2C7;text-decoration:none;">${portalLoginUrl}</a></div>
+      <p style="margin:12px 0 0 0;font-size:10px;color:#64748B;line-height:1.5;">${escapeHtml(CORPORATE_CONFIDENTIALITY_NOTICE)}</p>
+    </div>`;
+}
+
+function renderCorporateSignatureText(): string {
+  const portalLoginUrl = buildCanonicalPublicUrl(ROUTES.PORTAL.LOGIN);
+  return [
+    '------------------------------------------------------------------------',
+    'DESTRIA TECH INC',
+    'Enterprise Technology & Digital Transformation',
+    corporateIdentity.headquarters.fullAddress,
+    `Telephone: ${corporateIdentity.contact.telephone.display}`,
+    `Email: ${corporateIdentity.contact.email}`,
+    'Website: https://destriatech.com/',
+    `Client Portal: ${portalLoginUrl}`,
+    '',
+    CORPORATE_CONFIDENTIALITY_NOTICE,
+  ].join('\n');
+}
+
+function renderEmailShell(title: string, badge: string, bodyHtml: string): string {
+  const safeLogoUrl = escapeHtml(BRAND_ASSETS.hostedPrimaryLogoUrl);
+  const officialPhone = escapeHtml(corporateIdentity.contact.telephone.display);
+  const officialPhoneHref = escapeHtml(corporateIdentity.contact.telephone.href);
+  const officialEmail = escapeHtml(corporateIdentity.contact.email);
+  const officialAddress = escapeHtml(corporateIdentity.headquarters.fullAddress);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#0B1220;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#E2E8F0;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#0B1220;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background-color:#111827;border:1px solid #1E293B;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="padding:24px 28px;background:linear-gradient(135deg,#0B1F3B,#111827);border-bottom:1px solid #1E293B;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td width="54" valign="middle" style="padding-right:14px;">
+                    <img src="${safeLogoUrl}" alt="${escapeHtml(BRAND_ASSETS.altText)}" width="44" height="44" style="display:block;width:44px;height:44px;border-radius:9999px;border:1px solid #D4AF37;object-fit:cover;" />
+                  </td>
+                  <td valign="middle">
+                    <div style="font-size:11px;font-family:monospace;letter-spacing:1.5px;color:#00C2C7;text-transform:uppercase;margin-bottom:4px;">${escapeHtml(badge)}</div>
+                    <div style="font-size:20px;font-weight:700;color:#FFFFFF;letter-spacing:0.3px;">${escapeHtml(corporateIdentity.legalName)}</div>
+                    <div style="font-size:12px;color:#94A3B8;margin-top:2px;">${escapeHtml(corporateIdentity.networkName)} · Enterprise Technology &amp; Digital Transformation</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px;">
+              ${bodyHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 28px;background-color:#0B1220;border-top:1px solid #1E293B;font-size:11px;color:#94A3B8;line-height:1.6;">
+              <div><strong style="color:#E2E8F0;">${escapeHtml(corporateIdentity.legalName)}</strong> · ${officialAddress}</div>
+              <div>Official Telephone: <a href="${officialPhoneHref}" style="color:#00C2C7;text-decoration:none;">${officialPhone}</a> · Email: <a href="mailto:${officialEmail}" style="color:#00C2C7;text-decoration:none;">${officialEmail}</a></div>
+              <div style="margin-top:6px;color:#64748B;">${escapeHtml(COMMERCIAL_ENGAGEMENT_STATEMENT)}</div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+function formatConsultationChannelLabel(type: AppointmentRecord['consultationType']): string {
+  if (type === 'video') return 'Video Call';
+  if (type === 'phone') return 'Phone Call';
+  return 'Executive Briefing';
+}
+
+function formatAppointmentStatusLabel(status: AppointmentRecord['status']): string {
+  if (status === 'confirmed') return 'Confirmed';
+  if (status === 'cancelled') return 'Cancelled';
+  if (status === 'completed') return 'Completed';
+  return 'Pending Scheduling Confirmation';
+}
+
+function renderKeyValueRowsHtml(rows: Array<[string, string]>): string {
+  return rows
+    .map(
+      ([label, value]) => `
+        <tr>
+          <td style="padding:6px 10px 6px 0;font-size:12px;color:#94A3B8;vertical-align:top;width:190px;font-weight:600;">${escapeHtml(label)}</td>
+          <td style="padding:6px 0;font-size:13px;color:#F8FAFC;vertical-align:top;word-break:break-word;">${escapeHtml(value)}</td>
+        </tr>`
+    )
+    .join('');
+}
+
+function renderSectionBoxHtml(title: string, innerHtml: string): string {
+  return `
+    <div style="margin:0 0 16px 0;padding:14px 16px;background-color:#0B1220;border:1px solid #1E293B;border-radius:10px;">
+      <div style="font-size:11px;font-family:monospace;letter-spacing:1.2px;text-transform:uppercase;color:#00C2C7;font-weight:700;margin-bottom:8px;">${escapeHtml(title)}</div>
+      ${innerHtml}
+    </div>`;
+}
+
 export class TransactionalEmailService {
-  private readonly fromAddress: string;
   private readonly adminInbox: string;
-  private readonly defaultReplyTo: string;
+  private readonly dualConfigOverrides: DualNotificationOverrides;
 
   constructor(
     private readonly db: DatabaseRepository,
-    private readonly transport: EmailTransport = new ResendEmailTransport()
+    private readonly transport: EmailTransport = new ResendEmailTransport(),
+    adminInbox = process.env.ADMIN_NOTIFICATION_EMAIL || COMPANY_CONFIG.corporateEmail,
+    dualConfigOverrides: DualNotificationOverrides = {}
   ) {
-    const clientMailbox = CORPORATE_MAILBOX_DEFAULTS[1];
-    this.fromAddress =
-      (process.env.EMAIL_FROM || '').trim() || formatAuthorizedFromHeader(clientMailbox);
-    this.defaultReplyTo =
-      (process.env.EMAIL_REPLY_TO || '').trim() || clientMailbox.replyToAddress;
-    this.adminInbox =
-      (process.env.ADMIN_NOTIFICATION_EMAIL || '').trim() || CORPORATE_MAILBOX_DEFAULTS[0].emailAddress;
+    this.adminInbox = adminInbox.trim();
+    this.dualConfigOverrides = dualConfigOverrides;
   }
 
   public isConfigured(): boolean {
     return this.transport.isConfigured;
   }
 
-  public async fetchReceivedEmailFromProvider(emailId: string): Promise<ResendInboundMessagePayload | null> {
-    if (!this.transport.fetchReceivedEmail) return null;
-    return this.transport.fetchReceivedEmail(emailId);
+  public getDualNotificationConfig(): DualNotificationConfig {
+    return resolveDualNotificationConfig(this.dualConfigOverrides);
   }
 
-  private static getMaxDeliveryAttempts(): number {
-    const configured = Number(process.env.EMAIL_RETRY_MAX_ATTEMPTS || 5);
-    return Number.isFinite(configured) && configured >= 1 && configured <= 10 ? Math.floor(configured) : 5;
+  private async reconcilePendingWebhooksForOutbox(
+    outboxId: string,
+    providerReference: string,
+    correlationId?: string
+  ): Promise<void> {
+    if (!this.db.listPendingWebhookEventsByMessageId || !this.db.getOutboxById) return;
+    const pendingEvents = await this.db.listPendingWebhookEventsByMessageId(providerReference);
+    if (pendingEvents.length === 0) return;
+
+    for (const evt of pendingEvents) {
+      const current = await this.db.getOutboxById(outboxId);
+      if (!current) break;
+      const bounceMessage =
+        typeof (evt.payload as any)?.data?.bounce?.message === 'string'
+          ? (evt.payload as any).data.bounce.message
+          : undefined;
+      await this.applyWebhookTransitionToOutbox(
+        current,
+        evt.eventType,
+        evt.eventTimestampUtc,
+        evt.providerEventId,
+        bounceMessage,
+        correlationId
+      );
+      if (this.db.markWebhookEventReconciled) {
+        await this.db.markWebhookEventReconciled(evt.id, outboxId);
+      }
+    }
   }
 
-  private isAlreadyDispatchedOrDelivered(status: EmailOutboxRecord['status']): boolean {
-    return status === 'sent' || status === 'provider_accepted' || status === 'delivered';
-  }
+  private async applyWebhookTransitionToOutbox(
+    existing: EmailOutboxRecord,
+    eventType: string,
+    eventTs: string,
+    providerEventId: string,
+    bounceReason?: string,
+    correlationId?: string
+  ): Promise<{ status: string; updated: boolean }> {
+    const normalizedType = eventType.trim().toLowerCase();
 
-  /**
-   * Centralized Corporate Email Gateway dispatch entrypoint used by the Communications Center
-   * for direct compose, replies, forwards, and approved automatic acknowledgments.
-   * Always enforces authorized corporate sender identity and mandatory corporate branding.
-   */
-  public async dispatchCorporateGatewayEmail(input: {
-    mailboxSlugOrEmail: string;
-    to: string[];
-    cc?: string[];
-    bcc?: string[];
-    subject: string;
-    heading?: string;
-    greeting?: string;
-    bodyHtml: string;
-    bodyText?: string;
-    signatureHtml?: string;
-    signatureText?: string;
-    cta?: { label: string; url: string } | null;
-    inReplyTo?: string | null;
-    references?: string[];
-    messageIdHeader?: string;
-    isAutoReply?: boolean;
-    attachments?: EmailSendAttachmentPayload[];
-    idempotencyKey?: string;
-  }): Promise<{
-    result: EmailSendResult;
-    fromHeader: string;
-    replyTo: string;
-    brandedHtml: string;
-    brandedText: string;
-  }> {
-    const mailbox = resolveAuthorizedMailbox(input.mailboxSlugOrEmail);
-    const fromHeader = formatAuthorizedFromHeader(mailbox);
-    const replyTo = mailbox.replyToAddress;
-
-    const sanitizedInnerHtml = sanitizeEmailHtml(input.bodyHtml);
-    const rendered = renderCorporateBrandedEmail({
-      mailbox,
-      heading: input.heading || input.subject,
-      greeting: input.greeting,
-      bodyHtml: sanitizedInnerHtml,
-      bodyText: input.bodyText,
-      signatureHtml: input.signatureHtml,
-      signatureText: input.signatureText,
-      cta: input.cta,
-    });
-
-    const headers: Record<string, string> = {
-      'X-Ophireum-Outbound': '1',
-      ...(input.isAutoReply ? { 'Auto-Submitted': 'auto-replied', 'X-Ophireum-Auto-Reply': '1' } : {}),
-      ...(input.messageIdHeader ? { 'Message-ID': input.messageIdHeader } : {}),
-      ...(input.inReplyTo ? { 'In-Reply-To': input.inReplyTo } : {}),
-      ...(input.references && input.references.length > 0 ? { References: input.references.join(' ') } : {}),
-    };
-
-    const result = await this.transport.send({
-      to: input.to,
-      cc: input.cc,
-      bcc: input.bcc,
-      from: fromHeader,
-      replyTo,
-      subject: input.subject,
-      html: rendered.html,
-      text: rendered.text,
-      headers,
-      attachments: input.attachments,
-      idempotencyKey: input.idempotencyKey,
-    });
-
-    return {
-      result,
-      fromHeader,
-      replyTo,
-      brandedHtml: rendered.html,
-      brandedText: rendered.text,
-    };
-  }
-
-  private async dispatchOutboxItem(
-    item: EmailOutboxRecord,
-    correlationId?: string,
-    transientBody?: { htmlBody: string; textBody: string },
-    senderOverride?: { from: string; replyTo: string }
-  ): Promise<EmailOutboxRecord['status']> {
-    // Duplicate-send guard: never re-dispatch messages already accepted by provider or confirmed delivered
-    if (this.isAlreadyDispatchedOrDelivered(item.status)) {
-      return item.status;
+    if (normalizedType === 'email.delivered') {
+      // ERR-005: Preserve original deliveredAt on duplicate or late email.delivered events.
+      // Never overwrite permanent bounce/complaint terminal state.
+      if (existing.status === 'bounced' || existing.status === 'complained') {
+        return { status: existing.status, updated: false };
+      }
+      const preservedDeliveredAt = existing.deliveredAt || eventTs;
+      await this.db.updateOutboxStatus(existing.id, {
+        status: 'delivered',
+        providerReference: existing.providerReference,
+        deliveryAttempts: existing.deliveryAttempts,
+        deliveredAt: preservedDeliveredAt,
+        sentAt: existing.sentAt || existing.providerAcceptedAt || preservedDeliveredAt,
+        nextRetryAt: null,
+        claimedBy: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
+        lastWebhookEventId: providerEventId,
+        lastWebhookEventAt: eventTs,
+      });
+      logStructured('info', 'transactional_email_delivery_confirmed', {
+        correlationId,
+        outboxId: existing.id,
+        entityReference: existing.entityReference,
+        providerReference: existing.providerReference,
+        deliveredAt: preservedDeliveredAt,
+      });
+      return { status: 'delivered', updated: true };
     }
 
-    const attemptNumber = item.deliveryAttempts + 1;
-    const result = await this.transport.send({
-      to: item.recipientEmail,
-      from: senderOverride?.from || this.fromAddress,
-      replyTo: senderOverride?.replyTo || this.defaultReplyTo,
-      subject: item.subject,
-      html: transientBody?.htmlBody ?? item.htmlBody,
-      text: transientBody?.textBody ?? item.textBody,
-      headers: { 'X-Ophireum-Outbound': '1' },
-      idempotencyKey: item.dedupeKey,
-    });
-
-    if (result.status === 'sent') {
-      await this.db.updateOutboxStatus(item.id, {
-        status: 'sent',
-        providerReference: result.providerReference,
-        deliveryAttempts: attemptNumber,
-        sentAt: new Date().toISOString(),
+    if (normalizedType === 'email.delivery_delayed') {
+      // ERR-005: Out-of-order monotonic protection — never downgrade delivered/bounced/complained
+      if (
+        existing.status === 'delivered' ||
+        existing.status === 'bounced' ||
+        existing.status === 'complained'
+      ) {
+        return { status: existing.status, updated: false };
+      }
+      const reason = bounceReason || 'Resend webhook reported email.delivery_delayed';
+      await this.db.updateOutboxStatus(existing.id, {
+        status: 'delivery_delayed',
+        providerReference: existing.providerReference,
+        deliveryAttempts: existing.deliveryAttempts,
+        lastError: reason,
+        deliveryDelayedAt: existing.deliveryDelayedAt || eventTs,
         nextRetryAt: null,
+        lastWebhookEventId: providerEventId,
+        lastWebhookEventAt: eventTs,
       });
-      logStructured('info', 'email_dispatched_awaiting_delivery_webhook', {
+      logStructured('warn', 'transactional_email_delivery_delayed', {
         correlationId,
-        entityType: item.entityType,
-        entityReference: item.entityReference,
-        notificationType: item.notificationType,
-        recipientEmail: item.recipientEmail,
-        providerReference: result.providerReference,
+        outboxId: existing.id,
+        entityReference: existing.entityReference,
+        reason,
       });
-      return 'sent';
+      return { status: 'delivery_delayed', updated: true };
+    }
+
+    if (normalizedType === 'email.bounced') {
+      const reason = bounceReason || 'Resend webhook reported email.bounced';
+      await this.db.updateOutboxStatus(existing.id, {
+        status: 'bounced',
+        providerReference: existing.providerReference,
+        deliveryAttempts: existing.deliveryAttempts,
+        lastError: reason,
+        bouncedAt: existing.bouncedAt || eventTs,
+        nextRetryAt: null,
+        claimedBy: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
+        lastWebhookEventId: providerEventId,
+        lastWebhookEventAt: eventTs,
+      });
+      logStructured('warn', 'transactional_email_bounced', {
+        correlationId,
+        outboxId: existing.id,
+        entityReference: existing.entityReference,
+        reason,
+      });
+      return { status: 'bounced', updated: true };
+    }
+
+    if (normalizedType === 'email.complained') {
+      const reason = bounceReason || 'Resend webhook reported email.complained';
+      await this.db.updateOutboxStatus(existing.id, {
+        status: 'complained',
+        providerReference: existing.providerReference,
+        deliveryAttempts: existing.deliveryAttempts,
+        lastError: reason,
+        complainedAt: existing.complainedAt || eventTs,
+        nextRetryAt: null,
+        claimedBy: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
+        lastWebhookEventId: providerEventId,
+        lastWebhookEventAt: eventTs,
+      });
+      logStructured('warn', 'transactional_email_complained', {
+        correlationId,
+        outboxId: existing.id,
+        entityReference: existing.entityReference,
+        reason,
+      });
+      return { status: 'complained', updated: true };
+    }
+
+    return { status: existing.status, updated: false };
+  }
+
+  private async dispatchOutboxRecord(
+    record: EmailOutboxRecord,
+    correlationId?: string
+  ): Promise<DeliveryStatusSummary> {
+    // ERR-002: Never re-dispatch terminal or non-retryable bounce/complaint/delivered states
+    if (record.status === 'delivered') return 'delivered';
+    if (record.status === 'bounced') return 'bounced';
+    if (record.status === 'complained') return 'complained';
+    if (record.status === 'provider_accepted' || record.status === 'sent') return 'provider_accepted';
+
+    const attemptNumber = (record.deliveryAttempts || 0) + 1;
+    const attemptTimestamp = new Date().toISOString();
+    const replyTo =
+      record.replyTo ||
+      (typeof record.metadata?.replyTo === 'string' ? record.metadata.replyTo : undefined);
+    const idempotencyKey =
+      record.idempotencyKey ||
+      (typeof record.metadata?.idempotencyKey === 'string'
+        ? record.metadata.idempotencyKey
+        : buildNotificationIdempotencyKey({
+            entityType: record.entityType,
+            entityReference: record.entityReference,
+            notificationType: record.notificationType,
+            recipientEmail: record.recipientEmail,
+            eventRevision: record.eventRevision ?? 1,
+          }));
+
+    let result: EmailSendResult;
+    try {
+      result = await this.transport.send({
+        to: record.recipientEmail,
+        subject: record.subject,
+        html: record.htmlBody,
+        text: record.textBody,
+        replyTo,
+        idempotencyKey,
+      });
+    } catch (unexpectedErr: any) {
+      result = {
+        status: 'failed',
+        error: unexpectedErr?.message || 'Unexpected exception while dispatching email.',
+      };
+    }
+
+    const acceptedByProvider = result.status === 'provider_accepted' || result.status === 'sent';
+    const validProviderRef = typeof result.providerReference === 'string' ? result.providerReference.trim() : '';
+
+    if (acceptedByProvider && validProviderRef) {
+      const acceptedAt = result.providerAcceptedAt || new Date().toISOString();
+      await this.db.updateOutboxStatus(record.id, {
+        status: 'provider_accepted',
+        providerReference: validProviderRef,
+        deliveryAttempts: attemptNumber,
+        lastError: null,
+        lastAttemptAt: attemptTimestamp,
+        providerAcceptedAt: acceptedAt,
+        sentAt: acceptedAt,
+        nextRetryAt: null,
+        claimedBy: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
+      });
+      logStructured('info', 'transactional_email_provider_accepted', {
+        correlationId,
+        entityType: record.entityType,
+        entityReference: record.entityReference,
+        notificationType: record.notificationType,
+        providerReference: validProviderRef,
+      });
+
+      // ERR-005: Reconcile any webhook that arrived before provider_reference was persisted
+      await this.reconcilePendingWebhooksForOutbox(record.id, validProviderRef, correlationId).catch(() => {});
+      return 'provider_accepted';
+    }
+
+    if (acceptedByProvider && !validProviderRef) {
+      result = {
+        status: 'failed',
+        error: 'Email transport reported acceptance without a valid provider message ID.',
+      };
     }
 
     if (result.status === 'unconfigured') {
-      await this.db.updateOutboxStatus(item.id, {
+      await this.db.updateOutboxStatus(record.id, {
         status: 'unconfigured',
         deliveryAttempts: attemptNumber,
+        lastAttemptAt: attemptTimestamp,
         lastError: result.error,
         nextRetryAt: null,
+        claimedBy: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
       });
-      logStructured('warn', 'email_dispatch_skipped_unconfigured', {
+      logStructured('warn', 'transactional_email_unconfigured', {
         correlationId,
-        entityType: item.entityType,
-        entityReference: item.entityReference,
-        notificationType: item.notificationType,
+        entityType: record.entityType,
+        entityReference: record.entityReference,
+        notificationType: record.notificationType,
       });
       return 'unconfigured';
     }
 
-    const maxAttempts = TransactionalEmailService.getMaxDeliveryAttempts();
-    const isDeadLettered = attemptNumber >= maxAttempts;
-    const backoffMinutes = Math.min(60, Math.pow(2, attemptNumber));
-    const nextRetryAt = isDeadLettered
+    // ERR-002: Bounded retries with exponential backoff + jitter (or Retry-After on 429) -> dead_letter at max attempts
+    const exhausted = attemptNumber >= MAX_OUTBOX_DELIVERY_ATTEMPTS;
+    const baseDelaySeconds =
+      result.retryAfterSeconds ?? Math.min(7200, Math.pow(2, attemptNumber) * 120);
+    const jitterSeconds = Math.floor(Math.random() * 15);
+    const nextRetry = exhausted
       ? null
-      : new Date(Date.now() + backoffMinutes * 60 * 1000).toISOString();
-    await this.db.updateOutboxStatus(item.id, {
-      status: 'failed',
+      : new Date(Date.now() + (baseDelaySeconds + jitterSeconds) * 1000).toISOString();
+
+    await this.db.updateOutboxStatus(record.id, {
+      status: exhausted ? 'dead_letter' : 'failed',
       deliveryAttempts: attemptNumber,
-      lastError: isDeadLettered
-        ? `Dead-lettered after ${attemptNumber} attempts: ${result.error || 'provider error'}`
-        : result.error,
-      nextRetryAt,
+      lastAttemptAt: attemptTimestamp,
+      lastError: result.error || 'Email delivery failed.',
+      nextRetryAt: nextRetry,
+      deadLetteredAt: exhausted ? attemptTimestamp : null,
+      claimedBy: null,
+      claimedAt: null,
+      leaseExpiresAt: null,
     });
-    logStructured('error', isDeadLettered ? 'email_dead_lettered' : 'email_dispatch_failed', {
+    logStructured('error', exhausted ? 'transactional_email_dead_lettered' : 'transactional_email_failed', {
       correlationId,
-      entityType: item.entityType,
-      entityReference: item.entityReference,
-      notificationType: item.notificationType,
+      entityType: record.entityType,
+      entityReference: record.entityReference,
+      notificationType: record.notificationType,
       attemptNumber,
-      deadLettered: isDeadLettered,
+      nextRetryAt: nextRetry,
       error: result.error,
     });
+    return exhausted ? 'dead_letter' : 'failed';
+  }
+
+  private buildServiceInquiryTemplates(record: SolutionRequestRecord) {
+    const selectedLinesText =
+      record.selectedServices.length > 0
+        ? record.selectedServices.map((s) => {
+            const cat = getCatalogServiceById(s.id);
+            const optionLabels = (s.selectedOptionIds || [])
+              .map((oid) => cat?.configurableOptions?.find((o) => o.id === oid)?.label || oid)
+              .filter(Boolean);
+            const optText = optionLabels.length > 0 ? ` [Options: ${optionLabels.join(', ')}]` : '';
+            const modelText = s.engagementLabel ? ` — ${s.engagementLabel}` : '';
+            return `- ${s.title}${modelText}${optText}`;
+          })
+        : [`- ${record.serviceTitle || 'Customized Enterprise Solution Inquiry'}`];
+
+    const selectedLinesHtml = selectedLinesText
+      .map(
+        (line) =>
+          `<li style="margin:4px 0;color:#F8FAFC;font-size:13px;line-height:1.5;">${escapeHtml(
+            line.replace(/^- /, '')
+          )}</li>`
+      )
+      .join('');
+
+    const submissionUtc = record.createdAt || new Date().toISOString();
+    const submissionTimezone = record.submissionTimezone || 'UTC';
+    const requestSource = record.sourceChannel || 'Public Website';
+    const engagementScope = record.engagementScope || 'Subject to Formal Assessment';
+    const consentStatus =
+      record.privacyConsent && record.commercialPolicyConsent !== false
+        ? 'Confirmed (Privacy & Formal Proposal Commercial Policy)'
+        : 'Not Confirmed';
+    const supportingDocDisplay = record.fileName
+      ? `${record.fileName} (Filename reference recorded only — unverified files are not attached to email; secure transfer available via Client Portal)`
+      : 'None provided';
+
+    // 1. Customer acknowledgment email
+    const portalLoginUrl = buildCanonicalPublicUrl(ROUTES.PORTAL.LOGIN);
+    const customerSubject = `${corporateIdentity.legalName} — Enterprise Service Inquiry Received (${record.referenceCode})`;
+    const customerHtml = renderEmailShell(
+      customerSubject,
+      'Enterprise Service Inquiry Confirmation',
+      `
+        <p style="margin:0 0 14px 0;font-size:15px;color:#FFFFFF;">Dear ${escapeHtml(record.fullName)},</p>
+        <p style="margin:0 0 16px 0;font-size:14px;color:#CBD5E1;line-height:1.65;">
+          Your service inquiry has been successfully registered with <strong>${escapeHtml(corporateIdentity.legalName)}</strong>. Our authorized team will review your submitted requirements and coordinate further communication.
+        </p>
+        ${renderSectionBoxHtml(
+          'Inquiry Reference Summary',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Reference Number', record.referenceCode],
+              ['Submission Date (UTC)', submissionUtc],
+              ['Organization', record.company],
+              ['Engagement Scope', engagementScope],
+              ['Target Delivery Timeline', record.targetTimeline || 'To be confirmed during technical assessment'],
+              ['Commercial Status', 'Subject to Formal Assessment'],
+            ])}
+          </table>`
+        )}
+        <div style="margin-bottom:14px;font-size:12px;font-weight:700;color:#E2E8F0;text-transform:uppercase;letter-spacing:0.8px;">Selected Solution Frameworks</div>
+        <ul style="margin:0 0 18px 18px;padding:0;">${selectedLinesHtml}</ul>
+        <p style="margin:0 0 12px 0;font-size:13px;color:#CBD5E1;line-height:1.6;">
+          ${escapeHtml(COMMERCIAL_ENGAGEMENT_STATEMENT)}
+        </p>
+        <p style="margin:0 0 12px 0;font-size:13px;color:#CBD5E1;line-height:1.6;">
+          Existing and invited clients may also sign in to the <a href="${escapeHtml(portalLoginUrl)}" style="color:#00C2C7;text-decoration:none;font-weight:600;">DESTRIA TECH INC Client Portal</a> to track proposals and securely transfer documentation.
+        </p>
+        <p style="margin:0;font-size:13px;color:#CBD5E1;line-height:1.6;">
+          If you wish to coordinate directly with our team, please telephone <a href="${escapeHtml(corporateIdentity.contact.telephone.href)}" style="color:#00C2C7;text-decoration:none;font-weight:600;">${escapeHtml(corporateIdentity.contact.telephone.display)}</a> or reply to <a href="mailto:${escapeHtml(corporateIdentity.contact.email)}" style="color:#00C2C7;text-decoration:none;font-weight:600;">${escapeHtml(corporateIdentity.contact.email)}</a> referencing <strong>${escapeHtml(record.referenceCode)}</strong>.
+        </p>
+        ${renderCorporateSignatureHtml()}
+      `
+    );
+
+    const customerText = [
+      `Dear ${record.fullName},`,
+      '',
+      `Your service inquiry has been successfully registered with ${corporateIdentity.legalName}. Our authorized team will review your submitted requirements and coordinate further communication.`,
+      '',
+      `Reference Number: ${record.referenceCode}`,
+      `Submission Date & Time (UTC): ${submissionUtc}`,
+      `Organization: ${record.company}`,
+      `Engagement Scope: ${engagementScope}`,
+      `Target Delivery Timeline: ${record.targetTimeline || 'To be confirmed during technical assessment'}`,
+      'Commercial Status: Subject to Formal Assessment',
+      '',
+      'Selected Solution Frameworks:',
+      ...selectedLinesText,
+      '',
+      `Client Portal: ${portalLoginUrl}`,
+      '',
+      COMMERCIAL_ENGAGEMENT_STATEMENT,
+      '',
+      renderCorporateSignatureText(),
+    ].join('\n');
+
+    // 2. Dual-Recipient Authorized Notification Email (Section 10 + Section 12)
+    const internalSubject = `NEW ENTERPRISE SERVICE INQUIRY | DESTRIA TECH INC | ${record.referenceCode}`;
+
+    const internalHtml = renderEmailShell(
+      internalSubject,
+      'Authorized Enterprise Service Inquiry Alert',
+      `
+        <p style="margin:0 0 16px 0;font-size:14px;color:#E2E8F0;line-height:1.6;">
+          A new enterprise service inquiry has been registered with <strong>DESTRIA TECH INC</strong>. Reply directly to this email to respond to the prospective client.
+        </p>
+        ${renderSectionBoxHtml(
+          'INQUIRY METADATA',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Reference Number', record.referenceCode],
+              ['Submission Date & Time (UTC)', submissionUtc],
+              ['Submission Timezone', submissionTimezone],
+              ['Request Source', requestSource],
+              ['Commercial Status', 'Subject to Formal Assessment'],
+            ])}
+          </table>`
+        )}
+        ${renderSectionBoxHtml(
+          'CLIENT INFORMATION',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Full Legal Name', record.fullName],
+              ['Corporate or Business Email', record.email],
+              ['Direct Telephone Number', record.contactNumber],
+              ['Organization or Enterprise Name', record.company],
+              ...(record.industry ? [['Industry Sector', record.industry] as [string, string]] : []),
+            ])}
+          </table>`
+        )}
+        ${renderSectionBoxHtml(
+          'ENGAGEMENT DETAILS',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Selected Primary Solution', record.serviceTitle || 'Customized Enterprise Solution Inquiry'],
+              ['Engagement Scope', engagementScope],
+              ['Target Delivery Timeline', record.targetTimeline || 'Not specified'],
+              ['Privacy & Commercial Policy Consent', consentStatus],
+            ])}
+          </table>
+          <div style="margin-top:10px;font-size:11px;font-family:monospace;text-transform:uppercase;color:#94A3B8;">Selected Frameworks</div>
+          <ul style="margin:6px 0 0 18px;padding:0;">${selectedLinesHtml}</ul>`
+        )}
+        ${renderSectionBoxHtml(
+          'PROJECT REQUIREMENTS',
+          `<div style="font-size:13px;color:#F8FAFC;line-height:1.65;white-space:pre-wrap;">${escapeHtml(record.projectDescription)}</div>`
+        )}
+        ${renderSectionBoxHtml(
+          'SUPPORTING DOCUMENTATION',
+          `<div style="font-size:13px;color:#CBD5E1;line-height:1.6;">${escapeHtml(supportingDocDisplay)}</div>`
+        )}
+        ${renderCorporateSignatureHtml()}
+      `
+    );
+
+    const internalText = [
+      `NEW ENTERPRISE SERVICE INQUIRY | DESTRIA TECH INC | ${record.referenceCode}`,
+      '',
+      'INQUIRY METADATA',
+      `Reference Number: ${record.referenceCode}`,
+      `Submission Date & Time (UTC): ${submissionUtc}`,
+      `Submission Timezone: ${submissionTimezone}`,
+      `Request Source: ${requestSource}`,
+      'Commercial Status: Subject to Formal Assessment',
+      '',
+      'CLIENT INFORMATION',
+      `Full Legal Name: ${record.fullName}`,
+      `Corporate or Business Email: ${record.email}`,
+      `Direct Telephone Number: ${record.contactNumber}`,
+      `Organization or Enterprise Name: ${record.company}`,
+      ...(record.industry ? [`Industry Sector: ${record.industry}`] : []),
+      '',
+      'ENGAGEMENT DETAILS',
+      `Selected Primary Solution: ${record.serviceTitle || 'Customized Enterprise Solution Inquiry'}`,
+      `Engagement Scope: ${engagementScope}`,
+      `Target Delivery Timeline: ${record.targetTimeline || 'Not specified'}`,
+      `Privacy & Commercial Policy Consent: ${consentStatus}`,
+      'Selected Frameworks:',
+      ...selectedLinesText,
+      '',
+      'PROJECT REQUIREMENTS',
+      record.projectDescription,
+      '',
+      'SUPPORTING DOCUMENTATION',
+      supportingDocDisplay,
+      '',
+      renderCorporateSignatureText(),
+    ].join('\n');
+
+    return {
+      customerSubject,
+      customerHtml,
+      customerText,
+      internalSubject,
+      internalHtml,
+      internalText,
+      requestSource,
+    };
+  }
+
+  private buildConsultationTemplates(
+    appointment: AppointmentRecord,
+    kind: 'requested' | 'rescheduled' | 'cancelled' = 'requested'
+  ) {
+    const channelLabel = formatConsultationChannelLabel(appointment.consultationType);
+    const statusLabel = formatAppointmentStatusLabel(appointment.status);
+    const requestSource = appointment.sourceChannel || 'Public Website';
+    const requestTimestampUtc = appointment.createdAt || new Date().toISOString();
+    const equivalentUtc =
+      appointment.utcScheduledAt ||
+      computeEquivalentUtcSlot(
+        appointment.scheduledDate,
+        appointment.scheduledTimeSlot,
+        appointment.clientTimezone
+      )?.formattedUtc ||
+      `${appointment.scheduledDate} ${appointment.scheduledTimeSlot} (${appointment.clientTimezone})`;
+
+    const verifiedMeetingLinkDisplay =
+      appointment.calendarSyncStatus === 'synced' && appointment.meetingLink
+        ? appointment.meetingLink
+        : 'Pending scheduling confirmation — official meeting details will be issued upon formal confirmation.';
+
+    // 1. Customer acknowledgment email
+    const customerSubject =
+      kind === 'cancelled'
+        ? `Consultation Request Cancelled (${appointment.referenceCode}) — ${corporateIdentity.legalName}`
+        : kind === 'rescheduled'
+        ? `Consultation Reschedule Logged (${appointment.referenceCode}) — ${corporateIdentity.legalName}`
+        : `Consultation Request Received (${appointment.referenceCode}) — ${corporateIdentity.legalName}`;
+
+    const customerStatusMessage =
+      appointment.status === 'confirmed'
+        ? 'Your consultation appointment is confirmed on our executive calendar.'
+        : 'Your consultation request has been successfully registered. The requested schedule remains subject to availability and formal confirmation by our authorized team.';
+
+    const customerHtml = renderEmailShell(
+      customerSubject,
+      'Executive Consultation Request',
+      `
+        <p style="margin:0 0 14px 0;font-size:15px;color:#FFFFFF;">Dear ${escapeHtml(appointment.fullName)},</p>
+        <p style="margin:0 0 16px 0;font-size:14px;color:#CBD5E1;line-height:1.65;">
+          ${escapeHtml(customerStatusMessage)}
+        </p>
+        ${renderSectionBoxHtml(
+          'Consultation Request Summary',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Reference Number', appointment.referenceCode],
+              ['Appointment Status', statusLabel],
+              ['Consultation Channel', channelLabel],
+              ['Requested Representative', appointment.assignedConsultant],
+              ['Selected Date', appointment.scheduledDate],
+              ['Selected Time Slot', appointment.scheduledTimeSlot],
+              ['Client Timezone', appointment.clientTimezone],
+              ['Equivalent UTC Date & Time', equivalentUtc],
+              ...(appointment.calendarSyncStatus === 'synced' && appointment.meetingLink
+                ? [['Verified Meeting Link', appointment.meetingLink] as [string, string]]
+                : []),
+              ...(appointment.meetingLocation
+                ? [['Briefing Reference', appointment.meetingLocation] as [string, string]]
+                : []),
+            ])}
+          </table>`
+        )}
+        <p style="margin:0;font-size:13px;color:#CBD5E1;line-height:1.6;">
+          For urgent coordination, call <a href="${escapeHtml(corporateIdentity.contact.telephone.href)}" style="color:#00C2C7;text-decoration:none;font-weight:600;">${escapeHtml(corporateIdentity.contact.telephone.display)}</a> or email <a href="mailto:${escapeHtml(corporateIdentity.contact.email)}" style="color:#00C2C7;text-decoration:none;font-weight:600;">${escapeHtml(corporateIdentity.contact.email)}</a>.
+        </p>
+        ${renderCorporateSignatureHtml()}
+      `
+    );
+
+    const customerText = [
+      `Dear ${appointment.fullName},`,
+      '',
+      customerStatusMessage,
+      '',
+      `Reference Number: ${appointment.referenceCode}`,
+      `Appointment Status: ${statusLabel}`,
+      `Consultation Channel: ${channelLabel}`,
+      `Requested Representative: ${appointment.assignedConsultant}`,
+      `Selected Date: ${appointment.scheduledDate}`,
+      `Selected Time Slot: ${appointment.scheduledTimeSlot}`,
+      `Client Timezone: ${appointment.clientTimezone}`,
+      `Equivalent UTC Date and Time: ${equivalentUtc}`,
+      ...(appointment.calendarSyncStatus === 'synced' && appointment.meetingLink
+        ? [`Verified Meeting Link: ${appointment.meetingLink}`]
+        : []),
+      '',
+      renderCorporateSignatureText(),
+    ].join('\n');
+
+    // 2. Dual-Recipient Authorized Notification Email (Section 11 + Section 12)
+    const internalSubject =
+      kind === 'requested'
+        ? `NEW EXECUTIVE CONSULTATION REQUEST | DESTRIA TECH INC | ${appointment.referenceCode}`
+        : `EXECUTIVE CONSULTATION ${kind.toUpperCase()} | DESTRIA TECH INC | ${appointment.referenceCode}`;
+
+    const availabilityNote =
+      appointment.availabilityVerified === false
+        ? 'Live availability check was temporarily unverified at submission; verify schedule prior to formal confirmation.'
+        : 'Schedule slot verified against server bookings at submission.';
+
+    const internalHtml = renderEmailShell(
+      internalSubject,
+      'Authorized Executive Consultation Alert',
+      `
+        <p style="margin:0 0 16px 0;font-size:14px;color:#E2E8F0;line-height:1.6;">
+          A new executive consultation request has been registered with <strong>DESTRIA TECH INC</strong>. Reply directly to this email to communicate with the prospective client.
+        </p>
+        ${renderSectionBoxHtml(
+          'CONSULTATION METADATA',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Reference Number', appointment.referenceCode],
+              ['Request Timestamp (UTC)', requestTimestampUtc],
+              ['Request Source', requestSource],
+              ['Appointment Status', statusLabel],
+              ['Availability Verification', availabilityNote],
+            ])}
+          </table>`
+        )}
+        ${renderSectionBoxHtml(
+          'CLIENT INFORMATION',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Full Legal Name', appointment.fullName],
+              ['Corporate Email', appointment.email],
+              ['Direct Telephone', appointment.phone],
+              ['Organization or Enterprise Name', appointment.companyName],
+            ])}
+          </table>`
+        )}
+        ${renderSectionBoxHtml(
+          'CONSULTATION SCHEDULE',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ['Consultation Channel', channelLabel],
+              ['Requested Representative', appointment.assignedConsultant],
+              ['Selected Date', appointment.scheduledDate],
+              ['Selected Time Slot', appointment.scheduledTimeSlot],
+              ['Client Timezone', appointment.clientTimezone],
+              ['Equivalent UTC Date and Time', equivalentUtc],
+              ['Calendar Sync Status', appointment.calendarSyncStatus],
+              ['Meeting Link', verifiedMeetingLinkDisplay],
+              ...(appointment.meetingLocation
+                ? [['Executive Briefing Reference', appointment.meetingLocation] as [string, string]]
+                : []),
+            ])}
+          </table>`
+        )}
+        ${renderSectionBoxHtml(
+          'PROJECT REQUIREMENTS',
+          `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+            ${renderKeyValueRowsHtml([
+              ...(appointment.consultationPurpose
+                ? [['Consultation Purpose', appointment.consultationPurpose] as [string, string]]
+                : []),
+              ...(appointment.selectedSolution
+                ? [['Selected Solution', appointment.selectedSolution] as [string, string]]
+                : []),
+              ...(appointment.briefReferenceCode
+                ? [['Linked Project Brief Reference', appointment.briefReferenceCode] as [string, string]]
+                : []),
+              [
+                'Requirements & Discussion Notes',
+                appointment.notes || 'Not provided — to be scoped during initial consultation.',
+              ],
+            ])}
+          </table>`
+        )}
+        ${renderCorporateSignatureHtml()}
+      `
+    );
+
+    const internalText = [
+      internalSubject,
+      '',
+      'CONSULTATION METADATA',
+      `Reference Number: ${appointment.referenceCode}`,
+      `Request Timestamp (UTC): ${requestTimestampUtc}`,
+      `Request Source: ${requestSource}`,
+      `Appointment Status: ${statusLabel}`,
+      `Availability Verification: ${availabilityNote}`,
+      '',
+      'CLIENT INFORMATION',
+      `Full Legal Name: ${appointment.fullName}`,
+      `Corporate Email: ${appointment.email}`,
+      `Direct Telephone: ${appointment.phone}`,
+      `Organization or Enterprise Name: ${appointment.companyName}`,
+      '',
+      'CONSULTATION SCHEDULE',
+      `Consultation Channel: ${channelLabel}`,
+      `Requested Representative: ${appointment.assignedConsultant}`,
+      `Selected Date: ${appointment.scheduledDate}`,
+      `Selected Time Slot: ${appointment.scheduledTimeSlot}`,
+      `Client Timezone: ${appointment.clientTimezone}`,
+      `Equivalent UTC Date and Time: ${equivalentUtc}`,
+      `Calendar Sync Status: ${appointment.calendarSyncStatus}`,
+      `Meeting Link: ${verifiedMeetingLinkDisplay}`,
+      ...(appointment.meetingLocation
+        ? [`Executive Briefing Reference: ${appointment.meetingLocation}`]
+        : []),
+      '',
+      'PROJECT REQUIREMENTS',
+      ...(appointment.consultationPurpose
+        ? [`Consultation Purpose: ${appointment.consultationPurpose}`]
+        : []),
+      ...(appointment.selectedSolution ? [`Selected Solution: ${appointment.selectedSolution}`] : []),
+      ...(appointment.briefReferenceCode
+        ? [`Linked Project Brief Reference: ${appointment.briefReferenceCode}`]
+        : []),
+      `Requirements & Discussion Notes: ${
+        appointment.notes || 'Not provided — to be scoped during initial consultation.'
+      }`,
+      '',
+      renderCorporateSignatureText(),
+    ].join('\n');
+
+    return {
+      customerSubject,
+      customerHtml,
+      customerText,
+      internalSubject,
+      internalHtml,
+      internalText,
+      requestSource,
+    };
+  }
+
+  private summarizeOutcome(
+    customerStatus: DeliveryStatusSummary,
+    recipientStatuses: DeliveryStatusSummary[],
+    notificationsEnabled: boolean
+  ): DualRecipientDeliveryOutcome {
+    const providerAcceptedCount = recipientStatuses.filter(
+      (s) => s === 'provider_accepted' || s === 'delivered'
+    ).length;
+    const confirmedDeliveredCount = recipientStatuses.filter((s) => s === 'delivered').length;
+    const failedCount = recipientStatuses.filter(
+      (s) => s === 'failed' || s === 'dead_letter' || s === 'bounced' || s === 'complained'
+    ).length;
+    const unconfiguredCount = recipientStatuses.filter((s) => s === 'unconfigured').length;
+    const partialFailure = providerAcceptedCount > 0 && failedCount > 0;
+
+    let adminStatus: DeliveryStatusSummary;
+    if (!notificationsEnabled || recipientStatuses.length === 0) {
+      adminStatus = 'unconfigured';
+    } else if (confirmedDeliveredCount === recipientStatuses.length) {
+      adminStatus = 'delivered';
+    } else if (providerAcceptedCount === recipientStatuses.length) {
+      adminStatus = 'provider_accepted';
+    } else if (unconfiguredCount === recipientStatuses.length) {
+      adminStatus = 'unconfigured';
+    } else if (recipientStatuses.every((s) => s === 'queued')) {
+      adminStatus = 'queued';
+    } else {
+      adminStatus = 'failed';
+    }
+
+    const customerAccepted = customerStatus === 'provider_accepted' || customerStatus === 'delivered';
+    const adminAccepted =
+      !notificationsEnabled || adminStatus === 'provider_accepted' || adminStatus === 'delivered';
+
+    let overallStatus: DeliveryStatusSummary;
+    if (customerStatus === 'delivered' && (!notificationsEnabled || adminStatus === 'delivered')) {
+      overallStatus = 'delivered';
+    } else if (customerAccepted && adminAccepted) {
+      overallStatus = 'provider_accepted';
+    } else if (customerStatus === 'unconfigured' && adminStatus === 'unconfigured') {
+      overallStatus = 'unconfigured';
+    } else if (customerStatus === 'queued' && (adminStatus === 'queued' || !notificationsEnabled)) {
+      overallStatus = 'queued';
+    } else {
+      overallStatus = 'failed';
+    }
+
+    let deliveryState: DualRecipientDeliveryOutcome['deliveryState'];
+    if (overallStatus === 'delivered') {
+      deliveryState = 'confirmed_delivered';
+    } else if (overallStatus === 'provider_accepted') {
+      deliveryState = 'provider_accepted_awaiting_webhook';
+    } else if (partialFailure) {
+      deliveryState = 'partial_failure';
+    } else if (overallStatus === 'unconfigured') {
+      deliveryState = 'unconfigured';
+    } else if (overallStatus === 'queued') {
+      deliveryState = 'retry_scheduled';
+    } else {
+      deliveryState = 'failed';
+    }
+
+    return {
+      customerStatus,
+      adminStatus,
+      overallStatus,
+      deliveryState,
+      notifiedRecipientsCount: recipientStatuses.length,
+      providerAcceptedRecipientsCount: providerAcceptedCount,
+      confirmedDeliveredRecipientsCount: confirmedDeliveredCount,
+      // ERR-004: deliveredRecipientsCount reflects ONLY webhook-confirmed deliveries, NEVER provider acceptance
+      deliveredRecipientsCount: confirmedDeliveredCount,
+      failedRecipientsCount: failedCount,
+      partialFailure,
+      notificationsEnabled,
+    };
+  }
+
+  private mapOutboxStatusToSummary(status: EmailOutboxRecord['status']): DeliveryStatusSummary {
+    if (status === 'delivered') return 'delivered';
+    if (status === 'provider_accepted' || status === 'sent' || status === 'delivery_delayed') {
+      return 'provider_accepted';
+    }
+    if (status === 'unconfigured') return 'unconfigured';
+    if (status === 'queued' || status === 'processing' || status === 'retry_scheduled') return 'queued';
+    if (status === 'dead_letter') return 'dead_letter';
+    if (status === 'bounced') return 'bounced';
+    if (status === 'complained') return 'complained';
     return 'failed';
   }
 
-  public async enqueueAndSendSolutionRequestEmails(
-    requestRecord: SolutionRequestRecord,
+  /**
+   * ERR-010: Builds all outbox inputs (customer confirmation + dual authorized recipients)
+   * with deterministic recipient-identity idempotency keys (ERR-003) so the database can persist
+   * the parent request and all notification records atomically in a single transaction.
+   */
+  public buildSolutionRequestOutboxInputs(
+    record: SolutionRequestRecord,
     correlationId?: string
-  ): Promise<{
-    customerStatus: EmailOutboxRecord['status'];
-    adminStatus: EmailOutboxRecord['status'];
-    overallStatus: 'sent' | 'failed' | 'unconfigured';
-  }> {
-    const safeName = escapeHtml(requestRecord.fullName);
-    const safeOrg = escapeHtml(requestRecord.company);
-    const safeEmail = escapeHtml(requestRecord.email);
-    const safePhone = escapeHtml(requestRecord.contactNumber);
-    const safeNotes = escapeHtml(requestRecord.projectDescription);
-    const safeTimeline = escapeHtml(requestRecord.targetTimeline || 'To be confirmed');
+  ) {
+    const dualConfig = this.getDualNotificationConfig();
+    const templates = this.buildServiceInquiryTemplates(record);
+    const safeClientReplyTo = isValidEmailAddress(record.email) ? record.email.trim().toLowerCase() : undefined;
+    const normalizedCustomerEmail = record.email.trim().toLowerCase();
 
-    const serviceRowsHtml =
-      requestRecord.selectedServices.length > 0
-        ? requestRecord.selectedServices
-            .map(
-              (s) =>
-                `<li><strong>${escapeHtml(s.title)}</strong> — Starting at $${Number(
-                  s.startingUsd
-                ).toLocaleString('en-US')}${
-                  s.monthlyUsd ? ` + $${Number(s.monthlyUsd).toLocaleString('en-US')}/mo` : ''
-                }</li>`
-            )
-            .join('')
-        : `<li><strong>${escapeHtml(requestRecord.serviceTitle)}</strong></li>`;
+    const items: CreateOutboxInput[] = [
+      {
+        dedupeKey: `sol:${record.referenceCode}:customer:${normalizedCustomerEmail}`,
+        entityType: 'solution_request' as const,
+        entityReference: record.referenceCode,
+        recipientEmail: normalizedCustomerEmail,
+        replyTo: corporateIdentity.contact.email,
+        idempotencyKey: buildNotificationIdempotencyKey({
+          entityType: 'solution_request',
+          entityReference: record.referenceCode,
+          notificationType: 'customer_confirmation',
+          recipientEmail: normalizedCustomerEmail,
+          eventRevision: 1,
+        }),
+        requestSource: templates.requestSource,
+        notificationType: 'customer_confirmation' as const,
+        subject: templates.customerSubject,
+        htmlBody: templates.customerHtml,
+        textBody: templates.customerText,
+        eventRevision: 1,
+        metadata: {
+          correlationId,
+          referenceCode: record.referenceCode,
+          replyTo: corporateIdentity.contact.email,
+          requestSource: templates.requestSource,
+        },
+      },
+    ];
 
-    const servicesText =
-      requestRecord.selectedServices.length > 0
-        ? requestRecord.selectedServices
-            .map(
-              (s) =>
-                `- ${s.title}: Starting at $${Number(s.startingUsd).toLocaleString('en-US')}${
-                  s.monthlyUsd ? ` + $${Number(s.monthlyUsd).toLocaleString('en-US')}/mo` : ''
-                }`
-            )
-            .join('\n')
-        : `- ${requestRecord.serviceTitle}`;
+    const recipients = dualConfig.serviceInquiry.enabled ? dualConfig.serviceInquiry.recipients : [];
+    for (const rawRecipient of recipients) {
+      const recipientEmail = rawRecipient.trim().toLowerCase();
+      items.push({
+        dedupeKey: `sol:${record.referenceCode}:recipient:${recipientEmail}`,
+        entityType: 'solution_request' as const,
+        entityReference: record.referenceCode,
+        recipientEmail,
+        replyTo: safeClientReplyTo,
+        idempotencyKey: buildNotificationIdempotencyKey({
+          entityType: 'solution_request',
+          entityReference: record.referenceCode,
+          notificationType: 'admin_alert',
+          recipientEmail,
+          eventRevision: 1,
+        }),
+        requestSource: templates.requestSource,
+        notificationType: 'admin_alert' as const,
+        subject: templates.internalSubject,
+        htmlBody: templates.internalHtml,
+        textBody: templates.internalText,
+        eventRevision: 1,
+        metadata: {
+          correlationId,
+          referenceCode: record.referenceCode,
+          replyTo: safeClientReplyTo,
+          requestSource: templates.requestSource,
+        },
+      });
+    }
 
-    const clientMailbox = CORPORATE_MAILBOX_DEFAULTS[1];
-    const adminMailbox = CORPORATE_MAILBOX_DEFAULTS[0];
+    return { items, dualConfig };
+  }
 
-    // 1. Customer Confirmation Email (rendered through mandatory CorporateBrandingRenderer)
-    const customerSubject = `Ophireum Solution Request Received [${requestRecord.referenceCode}]`;
-    const customerRendered = renderCorporateBrandedEmail({
-      mailbox: clientMailbox,
-      heading: 'Official Solution Request Confirmation',
-      greeting: `Dear ${requestRecord.fullName},`,
-      bodyHtml: `
-        <p>Your preliminary project summary has been registered with reference <strong>${escapeHtml(requestRecord.referenceCode)}</strong> under ${safeOrg}.</p>
-        <p style="font-weight:700;margin-top:14px;">Selected Services</p>
-        <ul>${serviceRowsHtml}</ul>
-        <p><strong>Preliminary Starting Investment:</strong> $${requestRecord.estimatedOneTimeStartingUsd.toLocaleString('en-US')} USD${
-          requestRecord.estimatedMonthlyStartingUsd > 0
-            ? ` + $${requestRecord.estimatedMonthlyStartingUsd.toLocaleString('en-US')}/month`
-            : ''
-        }</p>
-        <p><strong>Target Timeline:</strong> ${safeTimeline}</p>
-        <p style="font-size:12px;color:#4B5563;">
-          Important Notice: All displayed figures represent preliminary starting estimates only and require formal engineering scoping before binding quotation.
-          Direct Executive Contact: ${escapeHtml(COMPANY_CONFIG.founderCeo)} (${escapeHtml(COMPANY_CONFIG.mobile)}).
-        </p>
-      `,
-      bodyText: [
-        `We have received your custom solution request under ${requestRecord.company} with reference ${requestRecord.referenceCode}.`,
-        '',
-        'Selected Services & Options:',
-        servicesText,
-        '',
-        `Preliminary Starting Estimate: $${requestRecord.estimatedOneTimeStartingUsd.toLocaleString('en-US')} USD${
-          requestRecord.estimatedMonthlyStartingUsd > 0
-            ? ` + $${requestRecord.estimatedMonthlyStartingUsd.toLocaleString('en-US')}/month`
-            : ''
-        }`,
-        `Target Timeline: ${requestRecord.targetTimeline || 'To be confirmed'}`,
-        '',
-        'Important Notice: All figures represent preliminary starting estimates only and do not constitute a binding quotation or contract until finalized by our engineering and executive team.',
-      ].join('\n'),
-    });
+  public buildAppointmentOutboxInputs(
+    appointment: AppointmentRecord,
+    correlationId?: string,
+    kind: 'requested' | 'rescheduled' | 'cancelled' = 'requested'
+  ) {
+    const dualConfig = this.getDualNotificationConfig();
+    const templates = this.buildConsultationTemplates(appointment, kind);
+    const safeClientReplyTo = isValidEmailAddress(appointment.email)
+      ? appointment.email.trim().toLowerCase()
+      : undefined;
+    const normalizedCustomerEmail = appointment.email.trim().toLowerCase();
+    const dedupeSuffix = kind === 'requested' ? 'req' : `${kind}:${appointment.updatedAt}`;
+    const eventRevision = kind === 'requested' ? 1 : `${kind}-${appointment.updatedAt.replace(/[^0-9]/g, '').slice(0, 14)}`;
+    const notificationType = kind === 'requested' ? ('appointment_request' as const) : ('appointment_update' as const);
 
-    const customerOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `sol-cust-${requestRecord.referenceCode}`,
-      entityType: 'solution_request',
-      entityReference: requestRecord.referenceCode,
-      recipientEmail: requestRecord.email,
-      notificationType: 'customer_confirmation',
-      subject: customerSubject,
-      htmlBody: customerRendered.html,
-      textBody: customerRendered.text,
-    });
+    const items: CreateOutboxInput[] = [
+      {
+        dedupeKey: `apt:${appointment.referenceCode}:customer:${normalizedCustomerEmail}:${dedupeSuffix}`,
+        entityType: 'appointment' as const,
+        entityReference: appointment.referenceCode,
+        recipientEmail: normalizedCustomerEmail,
+        replyTo: corporateIdentity.contact.email,
+        idempotencyKey: buildNotificationIdempotencyKey({
+          entityType: 'appointment',
+          entityReference: appointment.referenceCode,
+          notificationType,
+          recipientEmail: normalizedCustomerEmail,
+          eventRevision,
+        }),
+        requestSource: templates.requestSource,
+        notificationType,
+        subject: templates.customerSubject,
+        htmlBody: templates.customerHtml,
+        textBody: templates.customerText,
+        eventRevision: 1,
+        metadata: {
+          correlationId,
+          referenceCode: appointment.referenceCode,
+          kind,
+          replyTo: corporateIdentity.contact.email,
+          requestSource: templates.requestSource,
+        },
+      },
+    ];
 
-    const customerStatus =
-      customerOutbox.record.status === 'sent'
-        ? 'sent'
-        : await this.dispatchOutboxItem(customerOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(clientMailbox),
-            replyTo: clientMailbox.replyToAddress,
+    const recipients = dualConfig.executiveConsultation.enabled
+      ? dualConfig.executiveConsultation.recipients
+      : [];
+    for (const rawRecipient of recipients) {
+      const recipientEmail = rawRecipient.trim().toLowerCase();
+      items.push({
+        dedupeKey: `apt:${appointment.referenceCode}:recipient:${recipientEmail}:${dedupeSuffix}`,
+        entityType: 'appointment' as const,
+        entityReference: appointment.referenceCode,
+        recipientEmail,
+        replyTo: safeClientReplyTo,
+        idempotencyKey: buildNotificationIdempotencyKey({
+          entityType: 'appointment',
+          entityReference: appointment.referenceCode,
+          notificationType: 'admin_alert',
+          recipientEmail,
+          eventRevision,
+        }),
+        requestSource: templates.requestSource,
+        notificationType: 'admin_alert' as const,
+        subject: templates.internalSubject,
+        htmlBody: templates.internalHtml,
+        textBody: templates.internalText,
+        eventRevision: 1,
+        metadata: {
+          correlationId,
+          referenceCode: appointment.referenceCode,
+          kind,
+          replyTo: safeClientReplyTo,
+          requestSource: templates.requestSource,
+        },
+      });
+    }
+
+    return { items, dualConfig };
+  }
+
+  public async dispatchPersistedSolutionOutbox(
+    referenceCode: string,
+    outboxRecords: EmailOutboxRecord[],
+    notificationsEnabled: boolean,
+    correlationId?: string
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const customerRecord = outboxRecords.find((o) => o.notificationType === 'customer_confirmation');
+    const adminRecords = outboxRecords.filter((o) => o.notificationType === 'admin_alert');
+
+    const customerStatus: DeliveryStatusSummary = customerRecord
+      ? await this.dispatchOutboxRecord(customerRecord, correlationId)
+      : 'unconfigured';
+
+    const recipientStatuses: DeliveryStatusSummary[] = [];
+    if (notificationsEnabled && adminRecords.length > 0) {
+      const settled = await Promise.allSettled(
+        adminRecords.map((item) => this.dispatchOutboxRecord(item, correlationId))
+      );
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          recipientStatuses.push(s.value);
+        } else {
+          recipientStatuses.push('failed');
+          logStructured('error', 'dual_recipient_inquiry_dispatch_error', {
+            correlationId,
+            referenceCode,
+            error: s.reason?.message || 'Unexpected error sending recipient notification',
           });
+        }
+      }
+    }
 
-    // 2. Admin Notification Email
-    const adminSubject = `[New Solution Request] ${requestRecord.referenceCode} — ${requestRecord.company}`;
-    const adminRendered = renderCorporateBrandedEmail({
-      mailbox: adminMailbox,
-      heading: `New Client Solution Request: ${requestRecord.referenceCode}`,
-      bodyHtml: `
-        <p><strong>Name:</strong> ${safeName}<br/>
-        <strong>Email:</strong> ${safeEmail}<br/>
-        <strong>Phone:</strong> ${safePhone}<br/>
-        <strong>Organization:</strong> ${safeOrg}<br/>
-        <strong>Timeline:</strong> ${safeTimeline}<br/>
-        <strong>Submitted:</strong> ${escapeHtml(requestRecord.createdAt)}</p>
-        <p style="font-weight:700;">Selected Services</p>
-        <ul>${serviceRowsHtml}</ul>
-        <p><strong>Preliminary Server Estimate:</strong> $${requestRecord.estimatedOneTimeStartingUsd.toLocaleString('en-US')} USD${
-          requestRecord.estimatedMonthlyStartingUsd > 0
-            ? ` + $${requestRecord.estimatedMonthlyStartingUsd.toLocaleString('en-US')}/mo`
-            : ''
-        }</p>
-        <p style="font-weight:700;">Requirements Notes</p>
-        <p style="white-space:pre-line;background:#F3F4F6;padding:12px;border-radius:6px;">${safeNotes}</p>
-      `,
-      bodyText: [
-        `Reference Code: ${requestRecord.referenceCode}`,
-        `Submitted: ${requestRecord.createdAt}`,
-        `Client: ${requestRecord.fullName} (${requestRecord.email} | ${requestRecord.contactNumber})`,
-        `Organization: ${requestRecord.company}`,
-        `Target Timeline: ${requestRecord.targetTimeline || 'Not specified'}`,
-        `Preliminary Starting Estimate: $${requestRecord.estimatedOneTimeStartingUsd.toLocaleString('en-US')} USD (+ $${requestRecord.estimatedMonthlyStartingUsd.toLocaleString('en-US')}/mo)`,
-        '',
-        'Selected Services:',
-        servicesText,
-        '',
-        'Project Notes:',
-        requestRecord.projectDescription,
-      ].join('\n'),
-    });
-
-    const adminOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `sol-adm-${requestRecord.referenceCode}`,
-      entityType: 'solution_request',
-      entityReference: requestRecord.referenceCode,
-      recipientEmail: this.adminInbox,
-      notificationType: 'admin_alert',
-      subject: adminSubject,
-      htmlBody: adminRendered.html,
-      textBody: adminRendered.text,
-    });
-
-    const adminStatus =
-      adminOutbox.record.status === 'sent'
+    const outcome = this.summarizeOutcome(customerStatus, recipientStatuses, notificationsEnabled);
+    const legacyDbStatus: 'pending' | 'sent' | 'failed' | 'unconfigured' =
+      outcome.overallStatus === 'provider_accepted' || outcome.overallStatus === 'delivered'
         ? 'sent'
-        : await this.dispatchOutboxItem(adminOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(adminMailbox),
-            replyTo: adminMailbox.replyToAddress,
-          });
-
-    const overallStatus: 'sent' | 'failed' | 'unconfigured' =
-      customerStatus === 'sent' && adminStatus === 'sent'
-        ? 'sent'
-        : customerStatus === 'unconfigured' || adminStatus === 'unconfigured'
+        : outcome.overallStatus === 'unconfigured'
         ? 'unconfigured'
+        : outcome.overallStatus === 'queued'
+        ? 'pending'
         : 'failed';
+    await this.db.updateSolutionRequestEmailStatus(referenceCode, legacyDbStatus);
+    return outcome;
+  }
 
-    await this.db.updateSolutionRequestEmailStatus(requestRecord.referenceCode, overallStatus);
+  public async dispatchPersistedAppointmentOutbox(
+    referenceCode: string,
+    outboxRecords: EmailOutboxRecord[],
+    notificationsEnabled: boolean,
+    correlationId?: string
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const customerRecord = outboxRecords.find(
+      (o) => o.notificationType === 'appointment_request' || o.notificationType === 'appointment_update'
+    );
+    const adminRecords = outboxRecords.filter((o) => o.notificationType === 'admin_alert');
 
-    return { customerStatus, adminStatus, overallStatus };
+    const customerStatus: DeliveryStatusSummary = customerRecord
+      ? await this.dispatchOutboxRecord(customerRecord, correlationId)
+      : 'unconfigured';
+
+    const recipientStatuses: DeliveryStatusSummary[] = [];
+    if (notificationsEnabled && adminRecords.length > 0) {
+      const settled = await Promise.allSettled(
+        adminRecords.map((item) => this.dispatchOutboxRecord(item, correlationId))
+      );
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          recipientStatuses.push(s.value);
+        } else {
+          recipientStatuses.push('failed');
+          logStructured('error', 'dual_recipient_consultation_dispatch_error', {
+            correlationId,
+            referenceCode,
+            error: s.reason?.message || 'Unexpected error sending consultation notification',
+          });
+        }
+      }
+    }
+
+    return this.summarizeOutcome(customerStatus, recipientStatuses, notificationsEnabled);
+  }
+
+  /**
+   * ERR-011: Retrieves ACTUAL persisted delivery status for duplicate idempotent submissions
+   * instead of returning fabricated zeros or hardcoded 'unconfigured'.
+   */
+  public async getPersistedDeliveryOutcome(
+    entityType: 'solution_request' | 'appointment',
+    entityReference: string
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const dualConfig = this.getDualNotificationConfig();
+    const enabled =
+      entityType === 'solution_request'
+        ? dualConfig.serviceInquiry.enabled
+        : dualConfig.executiveConsultation.enabled;
+
+    if (!this.db.listOutboxByEntity) {
+      return this.summarizeOutcome('unconfigured', [], enabled);
+    }
+
+    const rows = await this.db.listOutboxByEntity(entityType, entityReference);
+    if (rows.length === 0) {
+      return this.summarizeOutcome('queued', [], enabled);
+    }
+
+    const customerRow = rows.find((r) => r.notificationType !== 'admin_alert');
+    const adminRows = rows.filter((r) => r.notificationType === 'admin_alert');
+
+    const customerStatus = customerRow
+      ? this.mapOutboxStatusToSummary(customerRow.status)
+      : 'unconfigured';
+    const recipientStatuses = adminRows.map((r) => this.mapOutboxStatusToSummary(r.status));
+    return this.summarizeOutcome(customerStatus, recipientStatuses, enabled);
+  }
+
+  public async enqueueAndSendSolutionRequestEmails(
+    record: SolutionRequestRecord,
+    correlationId?: string
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const { items, dualConfig } = this.buildSolutionRequestOutboxInputs(record, correlationId);
+    const outboxRecords: EmailOutboxRecord[] = [];
+    for (const item of items) {
+      const created = await this.db.createOutboxRecord(item);
+      outboxRecords.push(created.record);
+    }
+    return this.dispatchPersistedSolutionOutbox(
+      record.referenceCode,
+      outboxRecords,
+      dualConfig.serviceInquiry.enabled,
+      correlationId
+    );
   }
 
   public async enqueueAndSendAppointmentEmails(
     appointment: AppointmentRecord,
-    correlationId?: string
-  ): Promise<{
-    customerStatus: EmailOutboxRecord['status'];
-    adminStatus: EmailOutboxRecord['status'];
-  }> {
-    const isConfirmedCalendar = appointment.status === 'confirmed';
-    const statusLabel = isConfirmedCalendar
-      ? 'Calendar Appointment Confirmed'
-      : 'Pending Scheduling Request';
-
-    const subject = `Ophireum Consultation (${statusLabel}) [${appointment.referenceCode}]`;
-    const clientMailbox = CORPORATE_MAILBOX_DEFAULTS[1];
-    const adminMailbox = CORPORATE_MAILBOX_DEFAULTS[0];
-
-    const bodyHtml = `
-      <p>Reference Code: <strong>${escapeHtml(appointment.referenceCode)}</strong></p>
-      <p>Client: ${escapeHtml(appointment.fullName)} (${escapeHtml(appointment.companyName)})<br/>
-      Date: ${escapeHtml(appointment.scheduledDate)}<br/>
-      Time Slot: ${escapeHtml(appointment.scheduledTimeSlot)} (${escapeHtml(appointment.clientTimezone)})<br/>
-      Channel: ${escapeHtml(appointment.consultationType)}</p>
-      ${
-        appointment.meetingLink
-          ? `<p>Meeting Link: <a href="${escapeHtml(appointment.meetingLink)}">${escapeHtml(appointment.meetingLink)}</a></p>`
-          : `<p>A coordinator will confirm calendar invitation details with you shortly.</p>`
-      }
-    `;
-    const textBody = [
-      `${statusLabel}: ${appointment.referenceCode}`,
-      `Client: ${appointment.fullName} (${appointment.companyName})`,
-      `Date: ${appointment.scheduledDate} | Slot: ${appointment.scheduledTimeSlot} (${appointment.clientTimezone})`,
-      `Channel: ${appointment.consultationType}`,
-      appointment.meetingLink
-        ? `Meeting Link: ${appointment.meetingLink}`
-        : 'Meeting link / final confirmation will be issued upon calendar review.',
-    ].join('\n');
-
-    const renderedClient = renderCorporateBrandedEmail({
-      mailbox: clientMailbox,
-      heading: statusLabel,
-      greeting: `Dear ${appointment.fullName},`,
-      bodyHtml,
-      bodyText: textBody,
-    });
-
-    const custOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `apt-cust-${appointment.referenceCode}`,
-      entityType: 'appointment',
-      entityReference: appointment.referenceCode,
-      recipientEmail: appointment.email,
-      notificationType: 'appointment_request',
-      subject,
-      htmlBody: renderedClient.html,
-      textBody: renderedClient.text,
-    });
-    const customerStatus =
-      custOutbox.record.status === 'sent'
-        ? 'sent'
-        : await this.dispatchOutboxItem(custOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(clientMailbox),
-            replyTo: clientMailbox.replyToAddress,
-          });
-
-    const renderedAdmin = renderCorporateBrandedEmail({
-      mailbox: adminMailbox,
-      heading: statusLabel,
-      bodyHtml,
-      bodyText: textBody,
-    });
-    const admOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `apt-adm-${appointment.referenceCode}`,
-      entityType: 'appointment',
-      entityReference: appointment.referenceCode,
-      recipientEmail: this.adminInbox,
-      notificationType: 'admin_alert',
-      subject: `[Consultation Request] ${appointment.referenceCode} — ${appointment.scheduledDate} ${appointment.scheduledTimeSlot}`,
-      htmlBody: renderedAdmin.html,
-      textBody: renderedAdmin.text,
-    });
-    const adminStatus =
-      admOutbox.record.status === 'sent'
-        ? 'sent'
-        : await this.dispatchOutboxItem(admOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(adminMailbox),
-            replyTo: adminMailbox.replyToAddress,
-          });
-
-    return { customerStatus, adminStatus };
-  }
-
-  public async enqueueAndSendAppointmentUpdateEmails(
-    appointment: AppointmentRecord,
-    action: 'rescheduled' | 'cancelled' | 'confirmed',
-    correlationId?: string
-  ): Promise<{
-    customerStatus: EmailOutboxRecord['status'];
-    adminStatus: EmailOutboxRecord['status'];
-  }> {
-    const labelMap: Record<typeof action, string> = {
-      rescheduled: 'Consultation Rescheduled',
-      cancelled: 'Consultation Cancelled',
-      confirmed: 'Consultation Confirmed',
-    };
-    const statusLabel = labelMap[action];
-    const subject = `Ophireum Consultation Update (${statusLabel}) [${appointment.referenceCode}]`;
-    const clientMailbox = CORPORATE_MAILBOX_DEFAULTS[1];
-    const adminMailbox = CORPORATE_MAILBOX_DEFAULTS[0];
-
-    const bodyHtml = `
-      <p>Reference Code: <strong>${escapeHtml(appointment.referenceCode)}</strong></p>
-      <p>Status: <strong>${escapeHtml(appointment.status)}</strong><br/>
-      Date: ${escapeHtml(appointment.scheduledDate)}<br/>
-      Time Slot: ${escapeHtml(appointment.scheduledTimeSlot)} (${escapeHtml(appointment.clientTimezone)})</p>
-    `;
-    const textBody = `${statusLabel}: ${appointment.referenceCode}\nStatus: ${appointment.status}\nDate: ${appointment.scheduledDate} | Slot: ${appointment.scheduledTimeSlot}`;
-    const dedupeSuffix = `${action}-${appointment.updatedAt}`;
-
-    const renderedClient = renderCorporateBrandedEmail({
-      mailbox: clientMailbox,
-      heading: statusLabel,
-      greeting: `Dear ${appointment.fullName},`,
-      bodyHtml,
-      bodyText: textBody,
-    });
-    const custOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `apt-upd-cust-${appointment.referenceCode}-${dedupeSuffix}`,
-      entityType: 'appointment',
-      entityReference: appointment.referenceCode,
-      recipientEmail: appointment.email,
-      notificationType: 'appointment_update',
-      subject,
-      htmlBody: renderedClient.html,
-      textBody: renderedClient.text,
-    });
-    const customerStatus =
-      custOutbox.record.status === 'sent'
-        ? 'sent'
-        : await this.dispatchOutboxItem(custOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(clientMailbox),
-            replyTo: clientMailbox.replyToAddress,
-          });
-
-    const renderedAdmin = renderCorporateBrandedEmail({
-      mailbox: adminMailbox,
-      heading: statusLabel,
-      bodyHtml,
-      bodyText: textBody,
-    });
-    const admOutbox = await this.db.createOutboxRecord({
-      dedupeKey: `apt-upd-adm-${appointment.referenceCode}-${dedupeSuffix}`,
-      entityType: 'appointment',
-      entityReference: appointment.referenceCode,
-      recipientEmail: this.adminInbox,
-      notificationType: 'admin_alert',
-      subject: `[${statusLabel}] ${appointment.referenceCode}`,
-      htmlBody: renderedAdmin.html,
-      textBody: renderedAdmin.text,
-    });
-    const adminStatus =
-      admOutbox.record.status === 'sent'
-        ? 'sent'
-        : await this.dispatchOutboxItem(admOutbox.record, correlationId, undefined, {
-            from: formatAuthorizedFromHeader(adminMailbox),
-            replyTo: adminMailbox.replyToAddress,
-          });
-
-    return { customerStatus, adminStatus };
-  }
-
-  public async processResendWebhookEvent(event: {
-    type?: string;
-    data?: { email_id?: string; bounce_type?: string; reason?: string };
-  }): Promise<{ updated: boolean; mappedStatus?: EmailOutboxRecord['status'] }> {
-    const emailId = event?.data?.email_id;
-    const type = String(event?.type || '').toLowerCase();
-    if (!emailId || !this.db.updateOutboxByProviderReference) {
-      return { updated: false };
-    }
-    const statusMap: Record<string, EmailOutboxRecord['status']> = {
-      'email.sent': 'provider_accepted',
-      'email.delivered': 'delivered',
-      'email.bounced': 'bounced',
-      'email.delivery_delayed': 'retrying',
-      'email.complained': 'failed',
-      'email.failed': 'failed',
-    };
-    const mappedStatus = statusMap[type];
-    if (!mappedStatus) {
-      return { updated: false };
-    }
-    const updated = await this.db.updateOutboxByProviderReference(
-      emailId,
-      mappedStatus,
-      event?.data?.reason || event?.data?.bounce_type
-    );
-    return { updated, mappedStatus };
-  }
-
-  public async processRetryQueue(limit = 20): Promise<number> {
-    const items = await this.db.listRetryableOutbox(limit);
-    let processed = 0;
+    correlationId?: string,
+    kind: 'requested' | 'rescheduled' | 'cancelled' = 'requested'
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const { items, dualConfig } = this.buildAppointmentOutboxInputs(appointment, correlationId, kind);
+    const outboxRecords: EmailOutboxRecord[] = [];
     for (const item of items) {
-      if (this.isAlreadyDispatchedOrDelivered(item.status)) {
+      const created = await this.db.createOutboxRecord(item);
+      outboxRecords.push(created.record);
+    }
+    return this.dispatchPersistedAppointmentOutbox(
+      appointment.referenceCode,
+      outboxRecords,
+      dualConfig.executiveConsultation.enabled,
+      correlationId
+    );
+  }
+
+  /**
+   * Backwards-compatible alias for consultation notification dispatch.
+   */
+  public async sendAppointmentNotifications(
+    appointment: AppointmentRecord,
+    event: 'created' | 'requested' | 'rescheduled' | 'cancelled' = 'created',
+    correlationId?: string
+  ): Promise<DualRecipientDeliveryOutcome> {
+    const kind: 'requested' | 'rescheduled' | 'cancelled' =
+      event === 'created' ? 'requested' : event;
+    return this.enqueueAndSendAppointmentEmails(appointment, correlationId, kind);
+  }
+
+  /**
+   * ERR-002: Atomic multi-worker notification queue processing with worker lease claiming,
+   * expired lease recovery, bounded retries, dead-lettering, and non-retryable bounce/complaint guard.
+   */
+  public async processRetryQueue(
+    limit = 20,
+    correlationId?: string,
+    workerId = `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
+    leaseSeconds = 120
+  ): Promise<number> {
+    if (!this.transport.isConfigured) return 0;
+
+    const claimed = this.db.claimRetryableOutbox
+      ? await this.db.claimRetryableOutbox(workerId, limit, leaseSeconds)
+      : await this.db.listRetryableOutbox(limit);
+
+    let processed = 0;
+    for (const item of claimed) {
+      if (
+        item.status === 'bounced' ||
+        item.status === 'complained' ||
+        item.status === 'delivered' ||
+        item.status === 'dead_letter'
+      ) {
         continue;
       }
-      await this.dispatchOutboxItem(item);
-      processed += 1;
+      try {
+        await this.dispatchOutboxRecord(item, correlationId);
+        processed += 1;
+      } catch (err: any) {
+        logStructured('error', 'outbox_retry_item_error', {
+          correlationId,
+          workerId,
+          outboxId: item.id,
+          error: err?.message,
+        });
+      }
     }
     return processed;
   }
 
-  public async getOutboxOverview(options?: {
-    status?: EmailOutboxRecord['status'];
-    limit?: number;
-  }): Promise<{
-    summary: {
-      total: number;
-      queued: number;
-      dispatched: number;
-      delivered: number;
-      retrying: number;
-      bounced: number;
-      failed: number;
-      deadLettered: number;
-      unconfigured: number;
-      deliveryVerificationNote: string;
-    };
-    records: Array<
-      Omit<EmailOutboxRecord, 'htmlBody' | 'textBody'> & {
-        isDeadLettered: boolean;
-        deliveryPhase: 'queued' | 'dispatched' | 'delivered' | 'bounced' | 'retrying' | 'failed' | 'unconfigured';
-      }
-    >;
-  }> {
-    const allRecords = this.db.listOutboxRecords
-      ? await this.db.listOutboxRecords({ limit: 200 }).catch(() => [])
-      : [];
-    const filtered = options?.status
-      ? allRecords.filter((r) => r.status === options.status)
-      : allRecords;
-    const limit = Math.min(200, Math.max(1, options?.limit ?? 50));
-    const maxAttempts = TransactionalEmailService.getMaxDeliveryAttempts();
-
-    const summary = {
-      total: allRecords.length,
-      queued: allRecords.filter((r) => r.status === 'queued').length,
-      dispatched: allRecords.filter((r) => r.status === 'sent' || r.status === 'provider_accepted').length,
-      delivered: allRecords.filter((r) => r.status === 'delivered').length,
-      retrying: allRecords.filter((r) => r.status === 'retrying').length,
-      bounced: allRecords.filter((r) => r.status === 'bounced').length,
-      failed: allRecords.filter((r) => r.status === 'failed').length,
-      deadLettered: allRecords.filter(
-        (r) => r.status === 'failed' && r.deliveryAttempts >= maxAttempts
-      ).length,
-      unconfigured: allRecords.filter((r) => r.status === 'unconfigured').length,
-      deliveryVerificationNote:
-        'dispatched means provider accepted the API call; delivered is recorded exclusively upon verified provider webhook confirmation.',
-    };
-
-    const records = filtered.slice(0, limit).map(({ htmlBody: _h, textBody: _t, ...rest }) => ({
-      ...rest,
-      isDeadLettered: rest.status === 'failed' && rest.deliveryAttempts >= maxAttempts,
-      deliveryPhase:
-        rest.status === 'sent' || rest.status === 'provider_accepted'
-          ? ('dispatched' as const)
-          : rest.status,
-    }));
-
-    return { summary, records };
-  }
-
-  public async requeueAndDispatchOutboxRecord(
-    id: string,
+  /**
+   * Controlled admin manual retry for failed or dead-lettered notifications.
+   * Rejects already delivered records and never silently bypasses audit logging.
+   */
+  public async adminRetryOutboxRecord(
+    outboxId: string,
     correlationId?: string
-  ): Promise<{
-    ok: boolean;
-    statusCode: number;
-    error?: string;
-    status?: EmailOutboxRecord['status'];
-    record?: Omit<EmailOutboxRecord, 'htmlBody' | 'textBody'>;
-  }> {
-    if (!this.db.getOutboxRecordById || !this.db.resetOutboxForManualRetry) {
-      return {
-        ok: false,
-        statusCode: 503,
-        error: 'Durable outbox inspection is unavailable on the active database adapter.',
-      };
+  ): Promise<{ ok: boolean; status?: DeliveryStatusSummary; error?: string }> {
+    if (!this.db.getOutboxById) {
+      return { ok: false, error: 'Repository does not support single-record outbox inspection.' };
     }
-    const existing = await this.db.getOutboxRecordById(id);
+    const existing = await this.db.getOutboxById(outboxId);
     if (!existing) {
-      return { ok: false, statusCode: 404, error: 'Outbox email record not found.' };
+      return { ok: false, error: 'Notification outbox record not found.' };
     }
-    if (this.isAlreadyDispatchedOrDelivered(existing.status)) {
+    if (existing.status === 'delivered') {
+      return { ok: false, error: 'Notification was already confirmed delivered and cannot be re-dispatched.' };
+    }
+    if (existing.status === 'complained') {
       return {
         ok: false,
-        statusCode: 409,
-        error: `Duplicate send blocked: email ${id} is already in "${existing.status}" state.`,
+        error: 'Notification received a spam complaint and is permanently suppressed from re-dispatch.',
       };
     }
-    const reset = await this.db.resetOutboxForManualRetry(id);
-    if (!reset) {
+
+    // Reset attempt count if dead-lettered so admin manual retry gets a clean attempt
+    const resetRecord: EmailOutboxRecord = {
+      ...existing,
+      status: 'queued',
+      deliveryAttempts: existing.status === 'dead_letter' ? 0 : existing.deliveryAttempts,
+    };
+    await this.db.updateOutboxStatus(existing.id, {
+      status: 'queued',
+      deliveryAttempts: resetRecord.deliveryAttempts,
+      nextRetryAt: null,
+      deadLetteredAt: null,
+      claimedBy: null,
+      claimedAt: null,
+      leaseExpiresAt: null,
+      lastError: null,
+    });
+
+    const newStatus = await this.dispatchOutboxRecord(resetRecord, correlationId);
+    return { ok: true, status: newStatus };
+  }
+
+  /**
+   * ERR-005 & ERR-006: Processes verified Resend delivery webhook events with:
+   * - Strict UTC ISO-8601 timestamp validation & normalization
+   * - Durable event deduplication via notification_webhook_events
+   * - Preservation of original deliveredAt timestamp across duplicates
+   * - Out-of-order monotonic transition protection
+   * - Pending reconciliation storage if webhook arrives before provider_reference is saved
+   */
+  public async handleResendWebhookEvent(
+    payload: ResendWebhookEventPayload,
+    correlationId?: string,
+    options: { svixId?: string; svixTimestamp?: string } = {}
+  ): Promise<{
+    matched: boolean;
+    deduplicated?: boolean;
+    pendingReconciliation?: boolean;
+    status?: string;
+    outboxId?: string;
+    eventTimestampUtc?: string;
+  }> {
+    const eventType = String(payload.type || '').trim().toLowerCase();
+    const emailId = typeof payload.data?.email_id === 'string' ? payload.data.email_id.trim() : '';
+    const normalizedTs = normalizeWebhookTimestamp(payload.created_at, options.svixTimestamp);
+
+    if (!eventType) {
+      return { matched: false, eventTimestampUtc: normalizedTs.iso };
+    }
+
+    const providerEventId =
+      (options.svixId && options.svixId.trim()) ||
+      crypto
+        .createHash('sha256')
+        .update(`${eventType}|${emailId}|${String(payload.created_at || '')}`)
+        .digest('hex');
+
+    let persistedWebhookId: string | undefined;
+    if (this.db.recordWebhookEventOnce) {
+      const recorded = await this.db.recordWebhookEventOnce({
+        provider: 'resend',
+        providerEventId,
+        eventType,
+        providerMessageId: emailId || undefined,
+        eventTimestampUtc: normalizedTs.iso,
+        payload: (payload as unknown as Record<string, unknown>) || {},
+      });
+      persistedWebhookId = recorded.record.id;
+      if (!recorded.inserted && recorded.record.reconciled) {
+        return {
+          matched: true,
+          deduplicated: true,
+          status: 'duplicate_ignored',
+          outboxId: recorded.record.outboxId,
+          eventTimestampUtc: normalizedTs.iso,
+        };
+      }
+    }
+
+    if (!emailId || !this.db.findOutboxByProviderReference) {
       return {
-        ok: false,
-        statusCode: 409,
-        error: 'Email record could not be transitioned into retrying state.',
+        matched: false,
+        pendingReconciliation: Boolean(persistedWebhookId),
+        status: persistedWebhookId ? 'pending_reconciliation' : 'ignored',
+        eventTimestampUtc: normalizedTs.iso,
       };
     }
-    const newStatus = await this.dispatchOutboxItem(reset, correlationId);
-    const refreshed = (await this.db.getOutboxRecordById(id)) || reset;
-    const { htmlBody: _h, textBody: _t, ...safeRecord } = refreshed;
+
+    const existing = await this.db.findOutboxByProviderReference(emailId);
+    if (!existing) {
+      return {
+        matched: false,
+        pendingReconciliation: Boolean(persistedWebhookId),
+        status: persistedWebhookId ? 'pending_reconciliation' : 'unmatched',
+        eventTimestampUtc: normalizedTs.iso,
+      };
+    }
+
+    const bounceReason =
+      typeof payload.data?.bounce?.message === 'string' ? payload.data.bounce.message : undefined;
+
+    const transition = await this.applyWebhookTransitionToOutbox(
+      existing,
+      eventType,
+      normalizedTs.iso,
+      providerEventId,
+      bounceReason,
+      correlationId
+    );
+
+    if (persistedWebhookId && this.db.markWebhookEventReconciled) {
+      await this.db.markWebhookEventReconciled(persistedWebhookId, existing.id);
+    }
+
     return {
-      ok: true,
-      statusCode: 200,
-      status: newStatus,
-      record: safeRecord,
+      matched: true,
+      deduplicated: false,
+      status: transition.status,
+      outboxId: existing.id,
+      eventTimestampUtc: normalizedTs.iso,
     };
   }
 
-  private async enqueuePortalTransactionalEmail(input: {
-    dedupeKey: string;
-    entityType: 'solution_request' | 'appointment';
-    entityReference: string;
-    recipientEmail: string;
-    notificationType: EmailOutboxRecord['notificationType'];
-    mailboxSlug?: 'corporate-admin' | 'client-services';
-    headerSubtitle: string;
-    subject: string;
-    bodyHtml: string;
-    textBody: string;
-    storedBodyHtml?: string;
-    storedTextBody?: string;
-    cta?: { label: string; url: string } | null;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const mailbox = resolveAuthorizedMailbox(input.mailboxSlug || 'client-services');
-    const liveRendered = renderCorporateBrandedEmail({
-      mailbox,
-      heading: input.headerSubtitle,
-      bodyHtml: input.bodyHtml,
-      bodyText: input.textBody,
-      cta: input.cta,
-    });
-    const persistedRendered = input.storedBodyHtml
-      ? renderCorporateBrandedEmail({
-          mailbox,
-          heading: input.headerSubtitle,
-          bodyHtml: input.storedBodyHtml,
-          bodyText: input.storedTextBody ?? input.textBody,
-        })
-      : liveRendered;
-
-    const outbox = await this.db.createOutboxRecord({
-      dedupeKey: input.dedupeKey,
-      entityType: input.entityType,
-      entityReference: input.entityReference,
-      recipientEmail: input.recipientEmail,
-      notificationType: input.notificationType,
-      subject: input.subject,
-      htmlBody: persistedRendered.html,
-      textBody: persistedRendered.text,
-    });
-    return outbox.record.status === 'sent'
-      ? 'sent'
-      : await this.dispatchOutboxItem(
-          outbox.record,
-          input.correlationId,
-          input.storedBodyHtml || input.storedTextBody
-            ? { htmlBody: liveRendered.html, textBody: liveRendered.text }
-            : undefined,
-          {
-            from: formatAuthorizedFromHeader(mailbox),
-            replyTo: mailbox.replyToAddress,
-          }
-        );
+  public getConfiguredAdminInbox(): string {
+    return this.adminInbox;
   }
 
-  public async enqueueAndSendRegistrationVerificationEmail(input: {
-    userId: string;
-    email: string;
+  public async sendSolutionRequestEmails(record: SolutionRequestRecord, correlationId?: string) {
+    return this.enqueueAndSendSolutionRequestEmails(record, correlationId);
+  }
+
+  public async sendAppointmentEmails(
+    appointment: AppointmentRecord,
+    correlationId?: string,
+    kind: 'requested' | 'rescheduled' | 'cancelled' = 'requested'
+  ) {
+    return this.enqueueAndSendAppointmentEmails(appointment, correlationId, kind);
+  }
+
+  /**
+   * M18 & M19: Dispatches the 18-section (A-R) Executive Project Discovery Report to
+   * configured authorized recipients AND a separate Client-Facing Confirmation Email
+   * (strictly excluding internal lead scores/notes) via the durable email outbox.
+   */
+  public async enqueueAndSendFrontDeskReportEmails(params: {
+    referenceCode: string;
+    submittedAtUtc: string;
+    dossier: FrontDeskSessionDossier;
+    masterplan: PreliminaryProjectMasterplan;
+    consultationDetails?: {
+      referenceCode?: string;
+      status: 'confirmed' | 'pending_review';
+      scheduledDate?: string;
+      scheduledTimeSlot?: string;
+      clientTimezone?: string;
+      meetingLink?: string;
+    };
+    correlationId?: string;
+  }): Promise<{
+    outcome: DualRecipientDeliveryOutcome;
+    executiveSubject: string;
+    clientSubject: string;
+  }> {
+    const dualConfig = this.getDualNotificationConfig();
+    const clientEmail = (params.dossier.clientProfile.email || '').trim().toLowerCase();
+    const safeClientReplyTo = isValidEmailAddress(clientEmail) ? clientEmail : undefined;
+
+    const execEmail = buildFrontDeskExecutiveReportEmail({
+      referenceCode: params.referenceCode,
+      submittedAtUtc: params.submittedAtUtc,
+      dossier: params.dossier,
+      masterplan: params.masterplan,
+      consultationDetails: params.consultationDetails,
+    });
+
+    const clientConfirmEmail = buildFrontDeskClientConfirmationEmail({
+      referenceCode: params.referenceCode,
+      submittedAtUtc: params.submittedAtUtc,
+      dossier: params.dossier,
+      consultationDetails: params.consultationDetails,
+    });
+
+    let customerStatus: DeliveryStatusSummary = 'unconfigured';
+    if (safeClientReplyTo) {
+      const { record: custRecord } = await this.db.createOutboxRecord({
+        dedupeKey: `fd:${params.referenceCode}:customer:${safeClientReplyTo}`,
+        entityType: 'solution_request',
+        entityReference: params.referenceCode,
+        recipientEmail: safeClientReplyTo,
+        replyTo: corporateIdentity.contact.email,
+        idempotencyKey: buildNotificationIdempotencyKey({
+          entityType: 'solution_request',
+          entityReference: params.referenceCode,
+          notificationType: 'customer_confirmation',
+          recipientEmail: safeClientReplyTo,
+          eventRevision: 'fd1',
+        }),
+        requestSource: 'AI Front Desk',
+        notificationType: 'customer_confirmation',
+        subject: clientConfirmEmail.subject,
+        htmlBody: clientConfirmEmail.html,
+        textBody: clientConfirmEmail.text,
+        eventRevision: 1,
+        metadata: {
+          correlationId: params.correlationId,
+          referenceCode: params.referenceCode,
+          channel: 'ai_frontdesk',
+          replyTo: corporateIdentity.contact.email,
+        },
+      });
+      customerStatus = await this.dispatchOutboxRecord(custRecord, params.correlationId);
+    }
+
+    const recipients = dualConfig.serviceInquiry.enabled ? dualConfig.serviceInquiry.recipients : [];
+    const recipientStatuses: DeliveryStatusSummary[] = [];
+
+    if (recipients.length > 0) {
+      const settled = await Promise.allSettled(
+        recipients.map(async (rawRecipient) => {
+          const recipientEmail = rawRecipient.trim().toLowerCase();
+          const { record: rec } = await this.db.createOutboxRecord({
+            dedupeKey: `fd:${params.referenceCode}:exec:${recipientEmail}`,
+            entityType: 'solution_request',
+            entityReference: params.referenceCode,
+            recipientEmail,
+            replyTo: safeClientReplyTo,
+            idempotencyKey: buildNotificationIdempotencyKey({
+              entityType: 'solution_request',
+              entityReference: params.referenceCode,
+              notificationType: 'admin_alert',
+              recipientEmail,
+              eventRevision: 'fd1',
+            }),
+            requestSource: 'AI Front Desk',
+            notificationType: 'admin_alert',
+            subject: execEmail.subject,
+            htmlBody: execEmail.html,
+            textBody: execEmail.text,
+            eventRevision: 1,
+            metadata: {
+              correlationId: params.correlationId,
+              referenceCode: params.referenceCode,
+              channel: 'ai_frontdesk',
+              replyTo: safeClientReplyTo,
+            },
+          });
+          return this.dispatchOutboxRecord(rec, params.correlationId);
+        })
+      );
+
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          recipientStatuses.push(s.value);
+        } else {
+          recipientStatuses.push('failed');
+          logStructured('error', 'frontdesk_executive_report_dispatch_error', {
+            correlationId: params.correlationId,
+            referenceCode: params.referenceCode,
+            error: s.reason?.message || 'Unexpected error dispatching Front Desk executive report',
+          });
+        }
+      }
+    }
+
+    const outcome = this.summarizeOutcome(
+      customerStatus,
+      recipientStatuses,
+      dualConfig.serviceInquiry.enabled
+    );
+
+    const legacyDbStatus: 'pending' | 'sent' | 'failed' | 'unconfigured' =
+      outcome.overallStatus === 'provider_accepted' || outcome.overallStatus === 'delivered'
+        ? 'sent'
+        : outcome.overallStatus === 'unconfigured'
+        ? 'unconfigured'
+        : outcome.overallStatus === 'queued'
+        ? 'pending'
+        : 'failed';
+    await this.db.updateSolutionRequestEmailStatus(params.referenceCode, legacyDbStatus).catch(() => {});
+
+    return {
+      outcome,
+      executiveSubject: execEmail.subject,
+      clientSubject: clientConfirmEmail.subject,
+    };
+  }
+
+  public async dispatchPortalTransactionalEmail(params: {
+    to: string;
+    subject: string;
+    badge: string;
+    heading: string;
+    greetingName: string;
+    bodyParagraphs: string[];
+    ctaLabel?: string;
+    ctaUrl?: string;
+    fallbackCodeLabel?: string;
+    fallbackCodeValue?: string;
+    correlationId?: string;
+    emailType:
+      | 'verification'
+      | 'password_recovery'
+      | 'email_change'
+      | 'security_alert'
+      | 'proposal_notification'
+      | 'project_update'
+      | 'support_update'
+      | 'invoice_notification';
+  }): Promise<{
+    deliveryStatus:
+      | 'request_accepted'
+      | 'queued'
+      | 'provider_accepted'
+      | 'failed'
+      | 'delivery_unverified'
+      | 'unconfigured';
+    provider: string;
+    providerMessageId?: string;
+    error?: string;
+  }> {
+    const safeGreeting = escapeHtml(params.greetingName || 'Valued Client');
+    const paragraphsHtml = params.bodyParagraphs
+      .map((p) => `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.65;color:#CBD5E1;">${escapeHtml(p)}</p>`)
+      .join('');
+
+    const ctaHtml =
+      params.ctaLabel && params.ctaUrl
+        ? `<div style="margin:22px 0;">
+            <a href="${escapeHtml(params.ctaUrl)}" style="display:inline-block;padding:12px 22px;background-color:#00C2C7;color:#0B1220;font-size:13px;font-weight:700;text-decoration:none;border-radius:8px;">
+              ${escapeHtml(params.ctaLabel)}
+            </a>
+          </div>
+          <p style="margin:0 0 12px 0;font-size:12px;color:#94A3B8;word-break:break-all;">
+            If the button above does not open automatically, copy and paste this secure link into your browser:<br />
+            <a href="${escapeHtml(params.ctaUrl)}" style="color:#00C2C7;">${escapeHtml(params.ctaUrl)}</a>
+          </p>`
+        : '';
+
+    const codeHtml =
+      params.fallbackCodeLabel && params.fallbackCodeValue
+        ? `<div style="margin:16px 0;padding:12px 14px;background-color:#0F172A;border:1px solid #1E293B;border-radius:8px;">
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:#94A3B8;margin-bottom:4px;">
+              ${escapeHtml(params.fallbackCodeLabel)}
+            </div>
+            <div style="font-family:monospace;font-size:13px;color:#F8FAFC;word-break:break-all;">
+              ${escapeHtml(params.fallbackCodeValue)}
+            </div>
+          </div>`
+        : '';
+
+    const html = renderEmailShell(
+      params.subject,
+      params.badge,
+      `
+        <h2 style="margin:0 0 14px 0;font-size:20px;color:#FFFFFF;font-weight:700;">${escapeHtml(params.heading)}</h2>
+        <p style="margin:0 0 14px 0;font-size:14px;color:#E2E8F0;">Dear ${safeGreeting},</p>
+        ${paragraphsHtml}
+        ${ctaHtml}
+        ${codeHtml}
+        <p style="margin:18px 0 0 0;font-size:12px;color:#94A3B8;line-height:1.6;">
+          If you did not initiate this request, please contact ${escapeHtml(corporateIdentity.legalName)} immediately at ${escapeHtml(corporateIdentity.contact.email)} or ${escapeHtml(corporateIdentity.contact.telephone.display)}.
+        </p>
+      `
+    );
+
+    const textLines = [
+      `${corporateIdentity.legalName} (${corporateIdentity.networkName})`,
+      params.heading,
+      '',
+      `Dear ${params.greetingName || 'Valued Client'},`,
+      '',
+      ...params.bodyParagraphs,
+      ...(params.ctaUrl ? ['', `${params.ctaLabel || 'Action link'}: ${params.ctaUrl}`] : []),
+      ...(params.fallbackCodeValue
+        ? ['', `${params.fallbackCodeLabel || 'Security Token'}: ${params.fallbackCodeValue}`]
+        : []),
+      '',
+      `Official Support: ${corporateIdentity.contact.email} | ${corporateIdentity.contact.telephone.display}`,
+      corporateIdentity.headquarters.fullAddress,
+    ];
+
+    if (!this.transport.isConfigured) {
+      logStructured('warn', 'portal_email_unconfigured', {
+        correlationId: params.correlationId,
+        emailType: params.emailType,
+        recipientEmail: params.to,
+      });
+      return {
+        deliveryStatus: 'unconfigured',
+        provider: 'resend',
+        error: 'Transactional email provider (RESEND_API_KEY) is not configured on this server.',
+      };
+    }
+
+    const result = await this.transport.send({
+      to: params.to,
+      subject: params.subject,
+      html,
+      text: textLines.join('\n'),
+    });
+
+    if ((result.status === 'provider_accepted' || result.status === 'sent') && result.providerReference?.trim()) {
+      logStructured('info', 'portal_email_provider_accepted', {
+        correlationId: params.correlationId,
+        emailType: params.emailType,
+        recipientEmail: params.to,
+        providerReference: result.providerReference,
+      });
+      return {
+        deliveryStatus: 'provider_accepted',
+        provider: 'resend',
+        providerMessageId: result.providerReference,
+      };
+    }
+
+    logStructured('error', 'portal_email_dispatch_failed', {
+      correlationId: params.correlationId,
+      emailType: params.emailType,
+      recipientEmail: params.to,
+      error: result.error,
+    });
+    return {
+      deliveryStatus: result.status === 'unconfigured' ? 'unconfigured' : 'failed',
+      provider: 'resend',
+      error: result.error || 'Email provider rejected or failed to dispatch the message.',
+    };
+  }
+
+  public async sendPortalVerificationEmail(params: {
+    to: string;
     fullName: string;
     verificationToken: string;
     correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const safeName = escapeHtml(input.fullName);
-    const safeToken = escapeHtml(input.verificationToken);
-    const portalBase = (process.env.PUBLIC_SITE_URL || CANONICAL_BRAND_ORIGIN).replace(/\/$/, '');
-    const verifyUrl = `${portalBase}/portal/verify-email?token=${encodeURIComponent(input.verificationToken)}`;
-    const tokenDigest = crypto.createHash('sha256').update(input.verificationToken).digest('hex').slice(0, 12);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `reg-verify-${input.userId}-${tokenDigest}`,
-      entityType: 'solution_request',
-      entityReference: input.userId,
-      recipientEmail: input.email,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Verify Your OPHIREUM Client Portal Account',
-      subject: 'Verify Your OPHIREUM Client Portal Email Address',
-      bodyHtml: `<p>Welcome ${safeName},</p><p>Confirm ownership of your email address to activate your OPHIREUM Client Portal account. You may use the verification button below or paste this single-use verification code (valid for 24 hours):</p><p style="font-family:monospace;font-size:15px;color:#0E7490;background:#F3F4F6;border:1px solid #D1D5DB;padding:12px;border-radius:6px;">${safeToken}</p>`,
-      textBody: `Welcome ${input.fullName},\n\nVerify your OPHIREUM Client Portal account here: ${verifyUrl}\nSingle-use verification code (valid 24 hours): ${input.verificationToken}`,
-      storedBodyHtml: `<p>Welcome ${safeName},</p><p>Verification link and code dispatched in-flight [REDACTED_VERIFICATION_TOKEN].</p>`,
-      storedTextBody: `Welcome ${input.fullName},\n\nVerification link and code dispatched in-flight [REDACTED_VERIFICATION_TOKEN].`,
-      cta: { label: 'Verify Email Address', url: verifyUrl },
-      correlationId: input.correlationId,
+  }) {
+    const verificationUrl = `${buildCanonicalPublicUrl(ROUTES.PORTAL.VERIFY_EMAIL)}?token=${encodeURIComponent(
+      params.verificationToken
+    )}`;
+    return this.dispatchPortalTransactionalEmail({
+      to: params.to,
+      subject: `Verify your ${corporateIdentity.legalName} Client Portal email`,
+      badge: 'Email Verification',
+      heading: 'Confirm Your Client Portal Email Address',
+      greetingName: params.fullName,
+      bodyParagraphs: [
+        `Thank you for registering with the ${corporateIdentity.legalName} (${corporateIdentity.networkName}) Client Portal.`,
+        'Please confirm ownership of this email address within 24 hours to activate full account security and corporate communications.',
+      ],
+      ctaLabel: 'Verify Email Address',
+      ctaUrl: verificationUrl,
+      fallbackCodeLabel: 'Verification Code (Expires in 24 Hours)',
+      fallbackCodeValue: params.verificationToken,
+      correlationId: params.correlationId,
+      emailType: 'verification',
     });
   }
 
-  public async enqueueAndSendPasswordResetEmail(input: {
-    userId: string;
-    email: string;
-    resetToken: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const portalBase = (process.env.PUBLIC_SITE_URL || CANONICAL_BRAND_ORIGIN).replace(/\/$/, '');
-    const resetUrl = `${portalBase}/portal/forgot-password?token=${encodeURIComponent(input.resetToken)}`;
-    const tokenDigest = crypto.createHash('sha256').update(input.resetToken).digest('hex').slice(0, 12);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `pwd-reset-${input.userId}-${tokenDigest}`,
-      entityType: 'solution_request',
-      entityReference: input.userId,
-      recipientEmail: input.email,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Password Recovery Request',
-      subject: 'OPHIREUM Account Password Reset Instructions',
-      bodyHtml: `<p>A password reset was requested for your OPHIREUM Client Portal account.</p><p>Use the secure button below or enter this single-use reset token (valid for 1 hour):</p><p style="font-family:monospace;font-size:15px;color:#0E7490;background:#F3F4F6;border:1px solid #D1D5DB;padding:12px;border-radius:6px;">${escapeHtml(input.resetToken)}</p><p>If you did not request this, you can safely ignore this message.</p>`,
-      textBody: `OPHIREUM Password Reset Link: ${resetUrl}\nSingle-use Reset Token (valid 1 hour): ${input.resetToken}`,
-      storedBodyHtml: `<p>A password reset was requested for your OPHIREUM Client Portal account.</p><p>Single-use recovery token delivered strictly in-flight: [REDACTED_RECOVERY_TOKEN]</p>`,
-      storedTextBody: `OPHIREUM Password Reset Token (valid 1 hour): [REDACTED_RECOVERY_TOKEN]`,
-      cta: { label: 'Reset Account Password', url: resetUrl },
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendOrderConfirmationEmail(input: {
-    orderNumber: string;
-    recipientEmail: string;
-    currency: string;
-    totalMinor: number;
-    paymentStatus: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const formatted = `${input.currency} ${(input.totalMinor / 100).toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `ord-conf-${input.orderNumber}`,
-      entityType: 'solution_request',
-      entityReference: input.orderNumber,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Order Confirmation',
-      subject: `OPHIREUM Order Confirmed [${input.orderNumber}]`,
-      bodyHtml: `<p>Your order <strong>${escapeHtml(input.orderNumber)}</strong> has been recorded.</p><p><strong>Total:</strong> ${escapeHtml(formatted)}<br/><strong>Payment Status:</strong> ${escapeHtml(input.paymentStatus)}</p>`,
-      textBody: `Order ${input.orderNumber} recorded.\nTotal: ${formatted}\nPayment Status: ${input.paymentStatus}`,
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendPaymentReceiptEmail(input: {
-    paymentReference: string;
-    orderNumber: string;
-    recipientEmail: string;
-    currency: string;
-    amountMinor: number;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const formatted = `${input.currency} ${(input.amountMinor / 100).toLocaleString('en-US', { minimumFractionDigits: 2 })}`;
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `pay-rcpt-${input.paymentReference}`,
-      entityType: 'solution_request',
-      entityReference: input.paymentReference,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'corporate-admin',
-      headerSubtitle: 'Official Payment Receipt',
-      subject: `OPHIREUM Payment Receipt [${input.paymentReference}]`,
-      bodyHtml: `<p>We have verified payment for order <strong>${escapeHtml(input.orderNumber)}</strong>.</p><p><strong>Official Payment Reference:</strong> ${escapeHtml(input.paymentReference)}<br/><strong>Amount Paid:</strong> ${escapeHtml(formatted)}</p>`,
-      textBody: `Payment verified for order ${input.orderNumber}.\nPayment Reference: ${input.paymentReference}\nAmount Paid: ${formatted}`,
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendProjectUpdateEmail(input: {
-    projectReference: string;
-    projectTitle: string;
-    newStage: string;
-    recipientEmail: string;
-    eventId?: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const deterministicHash = crypto
-      .createHash('sha256')
-      .update(`${input.projectReference}|${input.newStage}|${input.recipientEmail.toLowerCase()}|${input.eventId || ''}`)
-      .digest('hex')
-      .slice(0, 16);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `proj-upd-${input.projectReference}-${deterministicHash}`,
-      entityType: 'solution_request',
-      entityReference: input.projectReference,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Project Stage Update',
-      subject: `Project Update: ${input.projectTitle} [${input.projectReference}]`,
-      bodyHtml: `<p>Your project <strong>${escapeHtml(input.projectTitle)}</strong> (${escapeHtml(input.projectReference)}) has moved to stage: <strong>${escapeHtml(input.newStage)}</strong>.</p>`,
-      textBody: `Project ${input.projectTitle} (${input.projectReference}) moved to stage: ${input.newStage}.`,
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendDeliverableReadyEmail(input: {
-    projectReference: string;
-    deliverableTitle: string;
-    recipientEmail: string;
-    eventId?: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const deterministicHash = crypto
-      .createHash('sha256')
-      .update(`${input.projectReference}|${input.deliverableTitle}|${input.recipientEmail.toLowerCase()}|${input.eventId || ''}`)
-      .digest('hex')
-      .slice(0, 16);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `deliv-ready-${input.projectReference}-${deterministicHash}`,
-      entityType: 'solution_request',
-      entityReference: input.projectReference,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Deliverable Ready for Review',
-      subject: `Deliverable Ready: ${input.deliverableTitle} [${input.projectReference}]`,
-      bodyHtml: `<p>A new deliverable <strong>${escapeHtml(input.deliverableTitle)}</strong> is ready for your review inside the OPHIREUM Client Portal under project ${escapeHtml(input.projectReference)}.</p>`,
-      textBody: `Deliverable "${input.deliverableTitle}" is ready for review on project ${input.projectReference}.`,
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendSupportTicketReplyEmail(input: {
-    ticketNumber: string;
-    subject: string;
-    replyPreview: string;
-    recipientEmail: string;
-    eventId?: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const deterministicHash = crypto
-      .createHash('sha256')
-      .update(`${input.ticketNumber}|${input.replyPreview.slice(0, 200)}|${input.recipientEmail.toLowerCase()}|${input.eventId || ''}`)
-      .digest('hex')
-      .slice(0, 16);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `ticket-reply-${input.ticketNumber}-${deterministicHash}`,
-      entityType: 'solution_request',
-      entityReference: input.ticketNumber,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: 'client-services',
-      headerSubtitle: 'Support Ticket Update',
-      subject: `Re: ${input.subject} [${input.ticketNumber}]`,
-      bodyHtml: `<p>Our support team responded to ticket <strong>${escapeHtml(input.ticketNumber)}</strong>:</p><blockquote style="background:#F3F4F6;padding:12px 14px;border-radius:6px;margin:12px 0;color:#111827;">${escapeHtml(input.replyPreview.slice(0, 600))}</blockquote>`,
-      textBody: `Support reply on ${input.ticketNumber}:\n\n${input.replyPreview.slice(0, 600)}`,
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendAdminInvitationEmail(input: {
-    invitationId: string;
-    recipientEmail: string;
+  public async sendPortalPasswordRecoveryEmail(params: {
+    to: string;
     fullName: string;
-    role: string;
-    invitedBy: string;
-    inviteToken: string;
-    correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const portalUrl = (process.env.PUBLIC_SITE_URL || CANONICAL_BRAND_ORIGIN).replace(/\/$/, '');
-    const inviteUrl = `${portalUrl}/admin?invite=${encodeURIComponent(input.inviteToken)}`;
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `admin-invite-${input.invitationId}`,
-      entityType: 'solution_request',
-      entityReference: `INV-${input.invitationId.slice(0, 8).toUpperCase()}`,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'admin_alert',
-      mailboxSlug: 'corporate-admin',
-      headerSubtitle: 'Administrator Access Invitation',
-      subject: 'You are invited to the OPHIREUM NETWORK Command Center',
-      bodyHtml: `<p>Hello ${escapeHtml(input.fullName)},</p><p>${escapeHtml(input.invitedBy)} invited you to join the <strong>OPHIREUM NETWORK Enterprise Command Center</strong> with role <strong>${escapeHtml(input.role)}</strong>.</p><p style="color:#4B5563;font-size:12px;">This single-use invitation link expires in 48 hours. Never forward it to anyone.</p>`,
-      textBody: `Hello ${input.fullName},\n\nYou were invited by ${input.invitedBy} to join the OPHIREUM NETWORK Command Center (role: ${input.role}).\nActivate your account: ${inviteUrl}\n\nThis single-use link expires in 48 hours.`,
-      storedBodyHtml: `<p>Hello ${escapeHtml(input.fullName)},</p><p>Administrator invitation link dispatched in-flight [REDACTED_INVITE_TOKEN].</p>`,
-      storedTextBody: `Hello ${input.fullName},\n\nAdministrator invitation link dispatched in-flight [REDACTED_INVITE_TOKEN].`,
-      cta: { label: 'Activate Administrator Account', url: inviteUrl },
-      correlationId: input.correlationId,
-    });
-  }
-
-  public async enqueueAndSendAdminPasswordResetEmail(input: {
-    recipientEmail: string;
     resetToken: string;
     correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const portalUrl = (process.env.PUBLIC_SITE_URL || CANONICAL_BRAND_ORIGIN).replace(/\/$/, '');
-    const resetUrl = `${portalUrl}/admin?reset=${encodeURIComponent(input.resetToken)}`;
-    const tokenFingerprint = crypto.createHash('sha256').update(input.resetToken).digest('hex').slice(0, 12);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `admin-reset-${tokenFingerprint}`,
-      entityType: 'solution_request',
-      entityReference: `ADMRST-${tokenFingerprint.toUpperCase()}`,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'admin_alert',
-      mailboxSlug: 'corporate-admin',
-      headerSubtitle: 'Administrator Password Recovery',
-      subject: 'OPHIREUM Command Center — Password Recovery Request',
-      bodyHtml: `<p>A password recovery request was submitted for your OPHIREUM NETWORK administrator account.</p><p style="color:#4B5563;font-size:12px;">This single-use link expires in 60 minutes. If you did not request this, contact corporate administration immediately.</p>`,
-      textBody: `Password recovery requested for your OPHIREUM NETWORK administrator account.\nReset link (expires in 60 minutes): ${resetUrl}`,
-      storedBodyHtml: `<p>Administrator password recovery link dispatched in-flight [REDACTED_RECOVERY_TOKEN].</p>`,
-      storedTextBody: `Administrator password recovery link dispatched in-flight [REDACTED_RECOVERY_TOKEN].`,
-      cta: { label: 'Reset Administrator Password', url: resetUrl },
-      correlationId: input.correlationId,
+  }) {
+    const resetUrl = `${buildCanonicalPublicUrl(ROUTES.PORTAL.RESET_PASSWORD)}?token=${encodeURIComponent(
+      params.resetToken
+    )}`;
+    return this.dispatchPortalTransactionalEmail({
+      to: params.to,
+      subject: `${corporateIdentity.legalName} Client Portal Password Recovery`,
+      badge: 'Security Recovery',
+      heading: 'Reset Your Client Portal Password',
+      greetingName: params.fullName,
+      bodyParagraphs: [
+        `We received a request to reset the password for your ${corporateIdentity.legalName} Client Portal account.`,
+        'This single-use recovery link expires in 60 minutes. Completing a password reset automatically revokes all prior active portal sessions.',
+      ],
+      ctaLabel: 'Reset Password',
+      ctaUrl: resetUrl,
+      fallbackCodeLabel: 'Single-Use Recovery Token (Expires in 60 Minutes)',
+      fallbackCodeValue: params.resetToken,
+      correlationId: params.correlationId,
+      emailType: 'password_recovery',
     });
   }
 
-  public async enqueueAndSendClientAccountStatusEmail(input: {
-    userId: string;
-    recipientEmail: string;
-    status: 'approved' | 'suspended' | 'reinstated' | 'terminated';
-    reason?: string;
+  public async sendPortalEmailChangeEmail(params: {
+    to: string;
+    fullName: string;
+    confirmationToken: string;
     correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const labels: Record<typeof input.status, string> = {
-      approved: 'Account Approved & Active',
-      suspended: 'Account Access Suspended',
-      reinstated: 'Account Access Reinstated',
-      terminated: 'Account Closed',
-    };
-    const stamp = Date.now().toString(36);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `client-status-${input.userId}-${input.status}-${stamp}`,
-      entityType: 'solution_request',
-      entityReference: `ACC-${input.userId.slice(0, 8).toUpperCase()}`,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: input.status === 'suspended' || input.status === 'terminated' ? 'corporate-admin' : 'client-services',
-      headerSubtitle: labels[input.status],
-      subject: `OPHIREUM Client Portal — ${labels[input.status]}`,
-      bodyHtml: `<p>Your OPHIREUM MULTIMEDIA PRODUCTION Client Portal account status has been updated to <strong>${escapeHtml(labels[input.status])}</strong>.</p>${input.reason ? `<p><strong>Reference Note:</strong> ${escapeHtml(input.reason)}</p>` : ''}`,
-      textBody: `Your OPHIREUM Client Portal account status is now: ${labels[input.status]}.${input.reason ? `\nNote: ${input.reason}` : ''}`,
-      correlationId: input.correlationId,
+  }) {
+    const confirmUrl = `${buildCanonicalPublicUrl(ROUTES.PORTAL.SECURITY)}?emailChangeToken=${encodeURIComponent(
+      params.confirmationToken
+    )}`;
+    return this.dispatchPortalTransactionalEmail({
+      to: params.to,
+      subject: `Confirm your new ${corporateIdentity.legalName} Client Portal email`,
+      badge: 'Account Security',
+      heading: 'Confirm Email Address Change',
+      greetingName: params.fullName,
+      bodyParagraphs: [
+        'A request was submitted to update the primary login email address on your DESTRIA TECH INC Client Portal account.',
+        'Use the confirmation code or secure link below within 60 minutes to complete this change.',
+      ],
+      ctaLabel: 'Open Security Settings',
+      ctaUrl: confirmUrl,
+      fallbackCodeLabel: 'Email Change Confirmation Code',
+      fallbackCodeValue: params.confirmationToken,
+      correlationId: params.correlationId,
+      emailType: 'email_change',
     });
   }
 
-  public async enqueueAndSendCorporateReplyEmail(input: {
-    threadCode: string;
-    recipientEmail: string;
+  public async sendPortalSecurityAlertEmail(params: {
+    to: string;
+    fullName: string;
+    eventTitle: string;
+    eventDetails: string;
+    correlationId?: string;
+  }) {
+    return this.dispatchPortalTransactionalEmail({
+      to: params.to,
+      subject: `Security Notice: ${params.eventTitle} — ${corporateIdentity.legalName}`,
+      badge: 'Security Alert',
+      heading: params.eventTitle,
+      greetingName: params.fullName,
+      bodyParagraphs: [
+        params.eventDetails,
+        'You can review active sessions and security settings inside your Client Portal at any time.',
+      ],
+      ctaLabel: 'Review Security Settings',
+      ctaUrl: buildCanonicalPublicUrl(ROUTES.PORTAL.SECURITY),
+      correlationId: params.correlationId,
+      emailType: 'security_alert',
+    });
+  }
+
+  public async sendPortalLifecycleNotificationEmail(params: {
+    to: string;
+    fullName: string;
     subject: string;
-    bodyText: string;
-    mailboxSlug?: 'corporate-admin' | 'client-services';
+    heading: string;
+    message: string;
+    actionLabel?: string;
+    actionPath?: string;
+    emailType:
+      | 'proposal_notification'
+      | 'project_update'
+      | 'support_update'
+      | 'invoice_notification';
     correlationId?: string;
-  }): Promise<EmailOutboxRecord['status']> {
-    const hash = crypto
-      .createHash('sha256')
-      .update(`${input.threadCode}|${input.bodyText.slice(0, 200)}|${Date.now()}`)
-      .digest('hex')
-      .slice(0, 12);
-    return this.enqueuePortalTransactionalEmail({
-      dedupeKey: `corp-reply-${input.threadCode}-${hash}`,
-      entityType: 'solution_request',
-      entityReference: input.threadCode,
-      recipientEmail: input.recipientEmail,
-      notificationType: 'customer_confirmation',
-      mailboxSlug: input.mailboxSlug || 'client-services',
-      headerSubtitle: 'Corporate Communications',
-      subject: input.subject.startsWith('Re:') ? input.subject : `Re: ${input.subject}`,
-      bodyHtml: `<p style="white-space:pre-line;">${escapeHtml(input.bodyText)}</p><p style="color:#4B5563;font-size:12px;">Reference: ${escapeHtml(input.threadCode)}</p>`,
-      textBody: `${input.bodyText}\n\nReference: ${input.threadCode}`,
-      correlationId: input.correlationId,
+  }) {
+    return this.dispatchPortalTransactionalEmail({
+      to: params.to,
+      subject: params.subject,
+      badge: 'Client Portal Update',
+      heading: params.heading,
+      greetingName: params.fullName,
+      bodyParagraphs: [params.message],
+      ctaLabel: params.actionLabel || 'Open Client Portal',
+      ctaUrl: buildCanonicalPublicUrl(params.actionPath || ROUTES.PORTAL.DASHBOARD),
+      correlationId: params.correlationId,
+      emailType: params.emailType,
     });
   }
 }
+
+export const NotificationEmailService = TransactionalEmailService;

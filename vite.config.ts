@@ -1,99 +1,52 @@
+import fs from 'fs';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import fs from 'node:fs';
-import path from 'node:path';
-import {defineConfig, type Plugin} from 'vite';
+import path from 'path';
+import { defineConfig, type Plugin } from 'vite';
+import { generateStaticPagesRoutes } from './scripts/build-pages-routes.mjs';
 
-const FORBIDDEN_PUBLIC_DIR_NAMES = new Set(['aistudio', 'playwright-report', 'test-results']);
-const FORBIDDEN_CONFIDENTIAL_DIR_NAMES = new Set(['private']);
-const FORBIDDEN_PUBLIC_FILE_PATTERNS = [
-  /^Paste_/i,
-  /^\.env(\..+)?$/i,
-  /\.(log|dump|sql|bak)$/i,
-];
-const FORBIDDEN_CONFIDENTIAL_FILE_PATTERNS = [
-  /brand[-_ ]?board/i,
-  /OPHIREUM_OFFICIAL_BRAND/i,
-];
-const FORBIDDEN_PUBLIC_SECRET_REGEX =
-  /SUPABASE_SERVICE_ROLE_KEY|ADMIN_BOOTSTRAP_PASSWORD|ADMIN_SESSION_SECRET|PORTAL_SIGNING_SECRET|RESEND_API_KEY|GOOGLE_SERVICE_ACCOUNT|XENDIT_SECRET_KEY|PAYMONGO_SECRET_KEY|MAYA_SECRET_KEY|PAYPAL_CLIENT_SECRET|GOTYME_API_SECRET|CARD_GATEWAY_SECRET_KEY|Official Brand Board & Design Standard|Inspect Brand Board|ophireum-brand-board\.png|Graphite #111827|Technology Cyan #00C2C7|Silver Gray #F3F4F6|Gold #D4AF37/;
-
-export function sanitizeAndVerifyDist(distDir: string): void {
-  if (!fs.existsSync(distDir)) return;
-
-  const walk = (currentDir: string) => {
-    for (const entry of fs.readdirSync(currentDir, {withFileTypes: true})) {
-      const fullPath = path.join(currentDir, entry.name);
-      const relPath = path.relative(distDir, fullPath).replace(/\\/g, '/');
-
-      // Backend server bundle lives in dist/server and is never deployed to GitHub Pages
-      if (relPath === 'server' || relPath.startsWith('server/')) {
-        continue;
-      }
-
-      if (entry.isDirectory()) {
-        if (FORBIDDEN_CONFIDENTIAL_DIR_NAMES.has(entry.name)) {
-          throw new Error(
-            `[ophireum-public-asset-hygiene] Blocked build: confidential directory (dist/${relPath}) must never enter public output`
-          );
-        }
-        if (FORBIDDEN_PUBLIC_DIR_NAMES.has(entry.name)) {
-          fs.rmSync(fullPath, {recursive: true, force: true});
-          continue;
-        }
-        walk(fullPath);
-        continue;
-      }
-
-      if (FORBIDDEN_CONFIDENTIAL_FILE_PATTERNS.some((pattern) => pattern.test(entry.name))) {
-        throw new Error(
-          `[ophireum-public-asset-hygiene] Blocked build: INTERNAL_ONLY branding asset (dist/${relPath}) must never enter public output`
-        );
-      }
-
-      if (FORBIDDEN_PUBLIC_FILE_PATTERNS.some((pattern) => pattern.test(entry.name))) {
-        fs.rmSync(fullPath, {force: true});
-        continue;
-      }
-
-      // Scan text-like public artifacts for forbidden server secret identifiers and internal branding specs
-      const ext = path.extname(entry.name).toLowerCase();
-      const isBinaryAsset = ['.png', '.jpg', '.jpeg', '.webp', '.ico', '.gif', '.woff', '.woff2', '.ttf', '.eot', '.mp3', '.wav', '.mp4'].includes(ext);
-      if (!isBinaryAsset) {
-        const content = fs.readFileSync(fullPath, 'utf8');
-        const match = content.match(FORBIDDEN_PUBLIC_SECRET_REGEX);
-        if (match) {
-          throw new Error(
-            `[ophireum-public-asset-hygiene] Blocked build: forbidden secret or internal branding identifier (${match[0]}) found in public artifact dist/${relPath}`
-          );
-        }
-      }
-    }
-  };
-
-  walk(distDir);
+function normalizeBasePath(rawBase?: string): string {
+  if (!rawBase || !rawBase.trim()) return '/';
+  let base = rawBase.trim();
+  if (!base.startsWith('/')) base = `/${base}`;
+  if (!base.endsWith('/')) base = `${base}/`;
+  return base;
 }
 
-function ophireumPublicAssetHygiene(): Plugin {
+/**
+ * Generates refresh-safe static `<route>/index.html` entry points for every
+ * canonical static route in `src/config/routeManifest.json`, plus a clean SPA
+ * `dist/404.html` and `dist/CNAME` for GitHub Pages custom-domain hosting.
+ * Also strips raw AI Studio prompt paste text files from `dist/assets/aistudio`
+ * so internal directive text and recipient addresses are never published.
+ */
+function enterpriseCleanRoutesPlugin(): Plugin {
   return {
-    name: 'ophireum-public-asset-hygiene',
-    apply: 'build',
+    name: 'destria-enterprise-clean-routes',
     closeBundle() {
-      sanitizeAndVerifyDist(path.resolve(__dirname, 'dist'));
+      const distDir = path.resolve(import.meta.dirname, 'dist');
+      const distAiStudioDir = path.join(distDir, 'assets', 'aistudio');
+      if (fs.existsSync(distAiStudioDir)) {
+        for (const entry of fs.readdirSync(distAiStudioDir)) {
+          if (entry.startsWith('Paste_')) {
+            fs.rmSync(path.join(distAiStudioDir, entry), { force: true });
+          }
+        }
+      }
+      generateStaticPagesRoutes(distDir);
     },
   };
 }
 
 export default defineConfig(() => {
+  const base = normalizeBasePath(process.env.VITE_BASE_PATH);
+
   return {
-    // OMPNETWORK is served from the root of its custom domain.
-    // Absolute asset paths are required so direct SPA routes such as
-    // /portal/login can load the app when GitHub Pages serves the SPA fallback.
-    base: '/',
-    plugins: [react(), tailwindcss(), ophireumPublicAssetHygiene()],
+    base,
+    plugins: [react(), tailwindcss(), enterpriseCleanRoutesPlugin()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

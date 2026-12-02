@@ -1,8 +1,9 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { apiUrl } from '../lib/apiClient';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const viteEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+const supabaseUrl = viteEnv.VITE_SUPABASE_URL || '';
+const supabaseAnonKey = viteEnv.VITE_SUPABASE_ANON_KEY || '';
 
 export const isSupabaseConfigured = Boolean(
   supabaseUrl &&
@@ -58,14 +59,21 @@ export interface ProjectBrief {
   status: 'draft' | 'reviewed_by_client' | 'confirmed';
 }
 
+export type ExecutiveConsultationPathway = 'ceo' | 'cto' | 'advisory';
+export type ConsultationSourceChannel = 'Public Website' | 'AI Chat' | 'AI Voice';
+
 export interface ConsultationAppointment {
   id?: string;
   referenceCode: string;
   client: ClientProfile;
   briefReferenceCode?: string;
+  executivePathway?: ExecutiveConsultationPathway;
   consultationType: 'video' | 'phone' | 'in_person';
+  consultationPurpose?: string;
+  selectedSolution?: string;
   scheduledDate: string;
   scheduledTimeSlot: string;
+  utcScheduledAt?: string;
   durationMinutes: number;
   clientTimezone: string;
   meetingLink?: string;
@@ -73,6 +81,8 @@ export interface ConsultationAppointment {
   assignedConsultant: string;
   status: 'pending_review' | 'confirmed' | 'rescheduled' | 'cancelled';
   calendarSyncStatus?: 'synced' | 'pending' | 'failed' | 'unconfigured';
+  sourceChannel?: ConsultationSourceChannel;
+  availabilityVerified?: boolean;
   createdAt: string;
 }
 
@@ -86,35 +96,127 @@ export const AVAILABLE_SLOTS = [
   '04:30 PM - 05:00 PM',
 ];
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 10000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveZonedDateToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date {
+  const targetAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const getOffsetMs = (probeMs: number): number => {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const parts = formatter.formatToParts(new Date(probeMs));
+    const lookup: Record<string, number> = {};
+    for (const part of parts) {
+      if (part.type !== 'literal') lookup[part.type] = Number(part.value);
+    }
+    const wallAsUtcMs = Date.UTC(
+      lookup.year,
+      lookup.month - 1,
+      lookup.day,
+      lookup.hour === 24 ? 0 : lookup.hour,
+      lookup.minute,
+      lookup.second
+    );
+    return wallAsUtcMs - probeMs;
+  };
+  let guessMs = targetAsUtcMs;
+  for (let i = 0; i < 3; i++) {
+    const refined = targetAsUtcMs - getOffsetMs(guessMs);
+    if (refined === guessMs) break;
+    guessMs = refined;
+  }
+  return new Date(guessMs);
+}
+
 export const supabaseService = {
-  async getBookedSlots(dateStr: string): Promise<{
+  async getBookedSlots(
+    dateStr: string,
+    timezone?: string
+  ): Promise<{
     bookedSlots: string[];
     calendarConfigured: boolean;
+    availabilityVerified: boolean;
+    warning?: string;
     error?: string;
   }> {
-    try {
-      const response = await fetch(
-        apiUrl(`/api/appointments/availability?date=${encodeURIComponent(dateStr)}`)
-      );
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.success) {
+    const query = new URLSearchParams({ date: dateStr });
+    if (timezone) query.set('timezone', timezone);
+    const endpoint = apiUrl(`/api/appointments/availability?${query.toString()}`);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetchWithTimeout(endpoint, { method: 'GET' }, 9000);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+          if (attempt === 0 && response.status >= 500) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          return {
+            bookedSlots: [],
+            calendarConfigured: false,
+            availabilityVerified: false,
+            warning:
+              data.error ||
+              'Live scheduling availability could not be verified right now. You may still submit your request as Pending Scheduling Confirmation.',
+          };
+        }
+
+        const verified = data.availabilityVerified !== false;
+        return {
+          bookedSlots: Array.isArray(data.bookedSlots) ? data.bookedSlots : [],
+          calendarConfigured: Boolean(data.calendarConfigured),
+          availabilityVerified: verified,
+          warning: typeof data.warning === 'string' ? data.warning : undefined,
+        };
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
         return {
           bookedSlots: [],
           calendarConfigured: false,
-          error: data.error || 'Real-time availability could not be verified from the database.',
+          availabilityVerified: false,
+          warning:
+            'Live scheduling availability could not be verified right now. You may select a preferred window and submit your request as Pending Scheduling Confirmation.',
         };
       }
-      return {
-        bookedSlots: Array.isArray(data.bookedSlots) ? data.bookedSlots : [],
-        calendarConfigured: Boolean(data.calendarConfigured),
-      };
-    } catch {
-      return {
-        bookedSlots: [],
-        calendarConfigured: false,
-        error: 'Unable to reach scheduling availability server.',
-      };
     }
+
+    return {
+      bookedSlots: [],
+      calendarConfigured: false,
+      availabilityVerified: false,
+      warning:
+        'Live scheduling availability could not be verified right now. You may submit your request as Pending Scheduling Confirmation.',
+    };
   },
 
   async bookAppointment(params: {
@@ -123,10 +225,15 @@ export const supabaseService = {
     phone: string;
     companyName: string;
     briefReferenceCode?: string;
+    executivePathway?: ExecutiveConsultationPathway;
     consultationType: 'video' | 'phone' | 'in_person';
+    consultationPurpose?: string;
+    selectedSolution?: string;
     scheduledDate: string;
     scheduledTimeSlot: string;
     clientTimezone: string;
+    sourceChannel?: ConsultationSourceChannel;
+    availabilityVerified?: boolean;
     idempotencyKey?: string;
     notes?: string;
   }): Promise<{
@@ -134,14 +241,30 @@ export const supabaseService = {
     appointment?: ConsultationAppointment;
     managementToken?: string;
     calendarSynced?: boolean;
+    confirmationMessage?: string;
+    emailDelivery?: {
+      customerStatus: string;
+      adminStatus: string;
+      overallStatus: string;
+      emailConfigured: boolean;
+    };
     error?: string;
   }> {
     try {
-      const response = await fetch(apiUrl('/api/appointments'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-      });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (params.idempotencyKey) {
+        headers['Idempotency-Key'] = params.idempotencyKey;
+      }
+
+      const response = await fetchWithTimeout(
+        apiUrl('/api/appointments'),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(params),
+        },
+        15000
+      );
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.success || !data.appointment) {
         return {
@@ -161,9 +284,13 @@ export const supabaseService = {
           companyName: raw.companyName,
         },
         briefReferenceCode: raw.briefReferenceCode,
+        executivePathway: raw.executivePathway || params.executivePathway || 'advisory',
         consultationType: raw.consultationType,
+        consultationPurpose: raw.consultationPurpose,
+        selectedSolution: raw.selectedSolution,
         scheduledDate: raw.scheduledDate,
         scheduledTimeSlot: raw.scheduledTimeSlot,
+        utcScheduledAt: raw.utcScheduledAt,
         durationMinutes: raw.durationMinutes || 30,
         clientTimezone: raw.clientTimezone,
         meetingLink: raw.meetingLink,
@@ -171,6 +298,8 @@ export const supabaseService = {
         assignedConsultant: raw.assignedConsultant,
         status: raw.status,
         calendarSyncStatus: raw.calendarSyncStatus,
+        sourceChannel: raw.sourceChannel || params.sourceChannel || 'Public Website',
+        availabilityVerified: raw.availabilityVerified,
         createdAt: raw.createdAt,
       };
 
@@ -179,11 +308,14 @@ export const supabaseService = {
         appointment: mapped,
         managementToken: data.managementToken,
         calendarSynced: Boolean(data.calendarSynced),
+        confirmationMessage:
+          typeof data.confirmationMessage === 'string' ? data.confirmationMessage : undefined,
+        emailDelivery: data.emailDelivery,
       };
     } catch {
       return {
         success: false,
-        error: 'Network error communicating with scheduling backend.',
+        error: 'Network error communicating with scheduling backend. Please retry.',
       };
     }
   },
@@ -197,13 +329,14 @@ export const supabaseService = {
     scheduledTimeSlot?: string;
   }): Promise<{ success: boolean; appointment?: any; error?: string }> {
     try {
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         apiUrl(`/api/appointments/${encodeURIComponent(params.referenceCode)}`),
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params),
-        }
+        },
+        12000
       );
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.success) {
@@ -216,12 +349,12 @@ export const supabaseService = {
   },
 
   generateGoogleCalendarUrl(appointment: ConsultationAppointment): string {
-    const title = encodeURIComponent(`OPHIREUM Consultation Request: ${appointment.referenceCode}`);
+    const title = encodeURIComponent(`DESTRIA TECH INC Consultation Request: ${appointment.referenceCode}`);
     const details = encodeURIComponent(
-      `Consultation with OPHIREUM MULTIMEDIA PRODUCTION.\nReference Code: ${appointment.referenceCode}\nStatus: ${appointment.status}\nMode: ${appointment.consultationType.toUpperCase()}\nClient: ${appointment.client.fullName} (${appointment.client.companyName})\nLead: ${appointment.assignedConsultant}`
+      `Consultation with DESTRIA TECH INC (DESTRIA NETWORK).\nReference Code: ${appointment.referenceCode}\nStatus: ${appointment.status}\nMode: ${appointment.consultationType.toUpperCase()}\nClient: ${appointment.client.fullName} (${appointment.client.companyName})\nLead: ${appointment.assignedConsultant}`
     );
     const location = encodeURIComponent(
-      appointment.meetingLocation || appointment.meetingLink || 'Clark Freeport Zone, Pampanga / Online (Link Pending Confirmation)'
+      appointment.meetingLocation || appointment.meetingLink || 'Online / Corporate Location (Pending Confirmation)'
     );
 
     try {
@@ -233,8 +366,14 @@ export const supabaseService = {
       if (period === 'AM' && hours === 12) hours = 0;
 
       const [yyyy, mm, dd] = appointment.scheduledDate.split('-').map(Number);
-      // Manila UTC+8 to UTC conversion
-      const utcStart = new Date(Date.UTC(yyyy, mm - 1, dd, hours - 8, m));
+      const utcStart = resolveZonedDateToUtc(
+        yyyy,
+        mm,
+        dd,
+        hours,
+        m,
+        appointment.clientTimezone || 'America/Denver'
+      );
       const utcEnd = new Date(utcStart.getTime() + appointment.durationMinutes * 60 * 1000);
 
       const fmt = (d: Date) => d.toISOString().replace(/-|:|\.\d\d\d/g, '');
@@ -245,19 +384,19 @@ export const supabaseService = {
   },
 
   generateDefaultBrief(category: string, client?: Partial<ClientProfile>): ProjectBrief {
-    const refCode = `OPM-BRF-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const refCode = `DTI-BRF-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     return {
       referenceCode: refCode,
       client: {
-        fullName: client?.fullName || 'Prospective Enterprise Client',
-        email: client?.email || 'client@enterprise.com',
-        phone: client?.phone || '+63 9XX XXX XXXX',
-        companyName: client?.companyName || 'Enterprise Partner',
-        industry: client?.industry || 'Technology & Digital Media',
-        location: client?.location || 'Clark Freeport Zone / Metro Manila',
+        fullName: client?.fullName || '',
+        email: client?.email || '',
+        phone: client?.phone || '',
+        companyName: client?.companyName || '',
+        industry: client?.industry || 'Technology & Digital Systems',
+        location: client?.location || 'Global / Remote',
       },
       requirements: {
-        category: category || 'Enterprise Digital Platform',
+        category: category || 'Customized Enterprise Solution',
         businessProblem: 'Comprehensive digital capability expansion and workflow modernization.',
         keyFeatures: [
           'Enterprise RBAC & Authentication Architecture',
@@ -265,8 +404,8 @@ export const supabaseService = {
           'Resilient Multi-Cloud Database Replication',
           'Production-Grade Responsive Interface & Dashboard',
         ],
-        budgetPreference: 'Enterprise Tier / Flexible',
-        targetTimeline: 'Standard 4 to 8 Week Implementation',
+        budgetPreference: 'Subject to Formal Assessment',
+        targetTimeline: 'Defined in Formal Proposal',
       },
       technicalArchitecture: {
         recommendedModules: [
@@ -275,7 +414,7 @@ export const supabaseService = {
           'Real-Time Status & Progress Dashboard',
           'Automated GitHub Actions CI/CD Pipeline',
         ],
-        suggestedStack: ['React 19', 'TypeScript', 'Node.js', 'PostgreSQL / Supabase', '@google/genai SDK'],
+        suggestedStack: ['React 19', 'TypeScript', 'Node.js', 'PostgreSQL / Supabase', 'Enterprise AI APIs'],
         infrastructure: 'Managed cloud architecture with database backups and access controls.',
         securityMeasures: [
           'Row-Level Security (RLS) enforcement',
@@ -284,13 +423,13 @@ export const supabaseService = {
         ],
       },
       commercialDiscovery: {
-        budgetPreference: 'Subject to milestone discovery',
-        timelinePreference: 'Standard staged rollout',
+        budgetPreference: 'Subject to Formal Assessment & Formal Proposal',
+        timelinePreference: 'Staged engineering rollout',
         suggestedPhases: [
-          'Phase 1: Architecture Review & Technical Spec',
-          'Phase 2: Prototype Development & Core Integration',
-          'Phase 3: QA Verification & Security Audit',
-          'Phase 4: Production Deployment & SLA Handover',
+          'Phase 1: Initial Consultation & Technical Assessment',
+          'Phase 2: Architecture Design & Core Integration',
+          'Phase 3: QA Verification & Security Review',
+          'Phase 4: Production Deployment & Support Handover',
         ],
         consultationAgenda: [
           'Deep dive into operational workflows',
